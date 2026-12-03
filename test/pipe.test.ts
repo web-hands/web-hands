@@ -42,7 +42,7 @@ test('two sessions open tabs through the host and each sees only its own', { tim
 
   const listA = text(await a.tool('tabs_list'));
   assert.match(listA, /tab 1: Title of https:\/\/example\.com\/ \| https:\/\/example\.com\//);
-  assert.match(listA, /^\[untrusted page content begins/, 'page titles must be marked as untrusted');
+  assert.match(listA, /^\[untrusted page content [0-9a-f]{12} begins/, 'page titles must be marked as untrusted');
   assert.match(text(await b.tool('tabs_list')), /No tabs/);
 
   const blocked = await a.tool('tab_open', { url: 'file:///etc/passwd' });

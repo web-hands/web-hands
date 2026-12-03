@@ -10,14 +10,16 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "rm -rf dist && tsc --noEmit && tsc -p tsconfig.build.json && esbuild host/index.ts --bundle --platform=node --format=esm --outfile=dist/host.mjs --log-level=warning && esbuild extension/background.ts --bundle --format=iife --target=chrome120 --outdir=dist/extension --log-level=warning && cp extension/manifest.json dist/extension/",
+    "build": "rm -rf dist && tsc --noEmit && tsc -p tsconfig.build.json && esbuild host/index.ts --bundle --platform=node --format=esm --outfile=dist/host.mjs --log-level=warning && esbuild extension/background.ts extension/snapshot.ts extension/text.ts --bundle --format=iife --target=chrome120 --outdir=dist/extension --log-level=warning && cp extension/manifest.json dist/extension/",
     "pretest": "npm run build",
     "test": "node --test \"dist/test/**/*.test.js\"",
     "setup": "npm run build && node dist/scripts/setup.js",
-    "doctor": "node dist/scripts/doctor.js"
+    "doctor": "node dist/scripts/doctor.js",
+    "e2e": "node dist/scripts/e2e.js"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "2.4.0"
+    "@modelcontextprotocol/server": "2.4.0",
+    "@mozilla/readability": "0.6.0"
   },
   "devDependencies": {
     "@types/chrome": "0.3.9",

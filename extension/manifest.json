@@ -5,7 +5,22 @@
   "description": "Lets a local AI agent operate this browser under site rules you set. No external server.",
   "minimum_chrome_version": "120",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvTlN+6Cp7Et4AQL/pZaw4w1lcBtDykiAlGquZIc9xbU6uWCKjUOXrOuqTp/HcEXsXvgmMSb1kNZqlZoUZfETkEkQkntBYrX7MZYofPjuw5ic/4kcGSnRK291eYUaHhZ/nb4kkCLWmu2DbAwIrFk6BKBhYk8zmz7FMX/W9SfFkj/85buoTDReiYvbk0sR8wOzS4tFoaeLlF/kGjQvFQOgNQrN4/00dtMdnjlL57NsecDo8QwRr4ZnFmgY1aRhishEJ0K3EZvYD+fF6dTotD6mxBgugFufNXgzxQxllw4iLwtL7whE2hqBR1FRvU4nqsAfnmwdqhmiOJ05kBMP+DxLcQIDAQAB",
-  "background": { "service_worker": "background.js" },
-  "action": { "default_title": "web-hands" },
-  "permissions": ["nativeMessaging", "tabs", "storage", "alarms"]
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "web-hands"
+  },
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "tabGroups",
+    "storage",
+    "alarms",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ]
 }
