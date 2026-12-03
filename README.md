@@ -1,0 +1,33 @@
+# web-hands
+
+Lets a local AI agent operate your own Chrome, under site rules you set. No external server.
+
+[한국어](README.ko.md)
+
+> **Status: early development.** Nothing is usable yet. This page will be filled in as the pieces land.
+
+## What it will be
+
+- **Local only.** An MCP server, a native messaging host and a Chrome extension, all running on your machine. There is no web-hands server and web-hands collects nothing. Page content the agent reads is passed to the AI tool you connect, and what happens to it from there follows that tool's policy.
+- **You set the rules.** A rules file says, per site, whether the agent may do nothing, read, or write. Sites that are not listed ask you first.
+- **The extension enforces them.** Rules are checked at the last point before a page is touched, and writes ask for confirmation.
+
+## What it will not do
+
+No detection evasion (pretending to be human, solving CAPTCHAs, dodging rate limits) and no bulk scraping or crawling features.
+
+## Development
+
+Requires Node.js 22 or later and macOS.
+
+```sh
+npm install
+npm run build   # type-check, compile to dist/, bundle the extension
+npm test
+```
+
+## License
+
+[Apache-2.0](LICENSE)
+
+This project is not affiliated with Google, Anthropic, or any website.

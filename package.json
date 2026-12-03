@@ -1,0 +1,26 @@
+{
+  "name": "web-hands",
+  "version": "0.1.0",
+  "description": "Lets a local AI agent operate your Chrome under site rules you set. No external server.",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "rm -rf dist && tsc --noEmit && tsc -p tsconfig.build.json && esbuild extension/background.ts --bundle --format=iife --target=chrome120 --outdir=dist/extension --log-level=warning && cp extension/manifest.json dist/extension/",
+    "pretest": "npm run build",
+    "test": "node --test \"dist/test/**/*.test.js\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "0.3.9",
+    "@types/node": "22.20.7",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}
