@@ -22,9 +22,14 @@ Node.js 22 이상과 macOS가 필요합니다.
 
 ```sh
 npm install
-npm run build   # 타입 검사, dist/로 변환, 확장 묶기
-npm test
+npm test         # 빌드한 뒤 테스트를 돌립니다
+npm run setup    # 빌드하고, 네이티브 호스트를 내 계정에 설치하고, 남은 단계를 안내합니다
+npm run doctor   # Claude Code에서 확장까지 이어지는 연결을 하나씩 점검합니다
 ```
+
+`npm run setup`은 이 폴더 밖의 두 곳에 파일을 씁니다. `~/.web-hands/`(호스트, 실행 래퍼, 동작 기록)와 크롬의 `NativeMessagingHosts` 폴더(호스트 위치를 크롬에 알려 주는 파일 하나)입니다. 확장을 로드하거나 Claude Code 설정을 바꾸지는 않고, 방법만 안내합니다.
+
+지금은 에이전트가 탭을 열고 자기가 연 탭 목록을 볼 수 있습니다. 페이지를 읽거나 바꾸는 기능은 아직 없습니다.
 
 ## 라이선스
 

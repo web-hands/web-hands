@@ -1,5 +1,12 @@
 {
   "extends": "./tsconfig.json",
-  "compilerOptions": { "noEmit": false },
-  "include": ["server", "host", "shared", "test"]
+  "compilerOptions": {
+    "noEmit": false
+  },
+  "include": [
+    "server",
+    "shared",
+    "scripts",
+    "test"
+  ]
 }

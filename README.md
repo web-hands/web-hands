@@ -22,9 +22,14 @@ Requires Node.js 22 or later and macOS.
 
 ```sh
 npm install
-npm run build   # type-check, compile to dist/, bundle the extension
-npm test
+npm test         # builds first, then runs the tests
+npm run setup    # builds, installs the native host for your user, prints the remaining steps
+npm run doctor   # checks every link between Claude Code and the extension
 ```
+
+`npm run setup` writes to two places outside this folder: `~/.web-hands/` (the host, its launcher and the activity log) and Chrome's `NativeMessagingHosts` folder (one file that tells Chrome where the host is). It does not load the extension or change your Claude Code configuration; it prints how to do both.
+
+So far the agent can open a tab and list the tabs it opened. It cannot read or change pages yet.
 
 ## License
 

@@ -3,8 +3,14 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "lib": ["ES2022", "DOM"],
-    "types": ["node", "chrome"],
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
+    "types": [
+      "node",
+      "chrome"
+    ],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
@@ -12,5 +18,12 @@
     "outDir": "dist",
     "noEmit": true
   },
-  "include": ["server", "host", "extension", "shared", "test"]
+  "include": [
+    "server",
+    "host",
+    "extension",
+    "shared",
+    "scripts",
+    "test"
+  ]
 }
