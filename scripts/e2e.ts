@@ -1,6 +1,10 @@
 // `npm run e2e`: drives the real Chrome through the real server, host and extension, against the
 // practice pages in test/pages served from localhost. It needs `npm run setup` done, the extension
 // loaded (and reloaded after a build), and Chrome open. It opens background tabs and closes them.
+//
+// The first run needs you: Chrome asks about three local addresses, and the script tells you which
+// button to press for each. Your answers are saved in rules.json like any others, so later runs
+// ask nothing. It never edits rules.json itself.
 import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -15,9 +19,10 @@ const paragraphs = Array.from({ length: 400 }, (_, i) => `<p>${i + 1}번째 문�
 function serve(other: () => string): Promise<Server> {
   const server = createServer((request, response) => {
     const name = new URL(request.url ?? '/', 'http://localhost').pathname.slice(1) || 'index.html';
+    if (name === 'to-blocked') return void response.writeHead(302, { location: `${blocked}/secret.html` }).end();
     if (!/^[\w-]+\.html$/.test(name)) return void response.writeHead(404).end();
     try {
-      const html = readFileSync(join(repo, 'test', 'pages', name), 'utf8').replaceAll('{{OTHER}}', other()).replace('{{PARAGRAPHS}}', paragraphs);
+      const html = readFileSync(join(repo, 'test', 'pages', name), 'utf8').replaceAll('{{OTHER}}', other()).replaceAll('{{BLOCKED}}', blocked).replace('{{PARAGRAPHS}}', paragraphs);
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html);
     } catch {
       response.writeHead(404).end();
@@ -43,10 +48,39 @@ const b = await serve(() => originA);
 // Two host names on purpose: the frames embedded from the other server are cross-origin and cross-site.
 const originA = `http://127.0.0.1:${(a.address() as AddressInfo).port}`;
 const originB = `http://localhost:${(b.address() as AddressInfo).port}`;
+// A third name for the first server. Chrome resolves every *.localhost name to this machine.
+const blocked = `http://blocked.localhost:${(a.address() as AddressInfo).port}`;
 
 const mcp = await startServer(dir);
 const tabs: number[] = [];
 try {
+  console.log(`site rules
+
+If Chrome opens a question window, answer it like this (each is asked once, then remembered):
+
+  127.0.0.1           →  읽기만 허용 / Allow reading
+  localhost           →  읽기만 허용 / Allow reading
+  blocked.localhost   →  차단 / Block
+
+Waiting for your answers. A window closes by itself after 90 seconds.
+`);
+  const openOrStop = async (url: string): Promise<number> => {
+    const out = text(await mcp.tool('tab_open', { url }));
+    const id = Number(/Opened tab (\d+)/.exec(out)?.[1]);
+    if (!id) throw new Error(`could not open ${url}:\n${out}`);
+    tabs.push(id);
+    return id;
+  };
+  await mcp.tool('tab_close', { tab: await openOrStop(`${originA}/leaf.html`) }).then(() => tabs.pop());
+  await mcp.tool('tab_close', { tab: await openOrStop(`${originB}/leaf.html`) }).then(() => tabs.pop());
+  const refused = await mcp.tool('tab_open', { url: `${blocked}/secret.html` });
+  check(refused.isError === true && /blocked/i.test(text(refused)), 'a site answered with "block" cannot be opened', text(refused));
+  lacks(text(refused), 'SECRET-TITLE', 'and its title is not given away');
+  const refusedAgain = await mcp.tool('tab_open', { url: `${blocked}/secret.html` });
+  check(refusedAgain.isError === true && text(refusedAgain).includes("Blocked by the user's rules: blocked.localhost"), 'the answer was remembered: no second question', text(refusedAgain));
+  check((await mcp.tool('tab_open', { url: 'https://chromewebstore.google.com/' })).isError === true, 'the Chrome Web Store is always blocked');
+  console.log('');
+
   const opened = text(await mcp.tool('tab_open', { url: `${originA}/index.html` }));
   const tab = Number(/Opened tab (\d+)/.exec(opened)?.[1]);
   if (!tab) throw new Error(`tab_open failed:\n${opened}`);
@@ -60,6 +94,7 @@ try {
   has(visible, 'text "이 페이지는 web-hands가 페이지를 제대로 읽는지 확인하는 데 씁니다."', 'a paragraph with inline markup is one line');
   has(visible, /link "긴 글 보기" \[e\d+\]/, 'link with a ref');
   has(visible, 'img "작은 그림"', 'image alt text');
+  has(visible, /link "" to "\/article\.html\?from=icon" \[e\d+\]/, 'a link with no text says where it leads');
   has(visible, /textbox "이름" value="홍길동" \[e\d+\]/, 'text field with its label and value');
   has(visible, /textbox "비밀번호" \(password\) \[e\d+\]/, 'password field is listed');
   lacks(visible, 'hunter2', 'password value is never read');
@@ -79,6 +114,9 @@ try {
   has(visible, new RegExp(`iframe "같은 출처 프레임" ${originA}/frame\\.html\\n  - text "프레임 안의 글"\\n  - button "프레임 버튼" \\[f\\d+e\\d+\\]`), 'same-origin frame is placed under its iframe');
   has(visible, new RegExp(`iframe "다른 출처 프레임" ${originB}/frame\\.html\\?nested\\n  - text "프레임 안의 글"\\n  - button "프레임 버튼" \\[f\\d+e\\d+\\]\\n  - iframe ${originA}/leaf\\.html\\n    - button "가장 안쪽 버튼" \\[f\\d+e\\d+\\]`), 'cross-origin frame and the frame nested in it');
   lacks(visible, 'position on the page unknown', 'every frame was placed');
+  has(visible, 'iframe "차단된 프레임"\n', 'the iframe of a blocked site is listed, with nothing under it');
+  lacks(visible, 'BLOCKED-SITE-TEXT', 'and its content is not read');
+  has(visible, "Frames from these sites were left out because the user's rules do not allow reading them: blocked.localhost.", 'the output says which site was left out');
   const frameRefs = [...visible.matchAll(/\[(f\d+e\d+)\]/g)].map((match) => match[1]);
   check(new Set(frameRefs).size === 3, 'refs in different frames do not collide', frameRefs.join(' '));
 
@@ -92,6 +130,9 @@ try {
   has(whole, 'OFFSCREEN-TEXT', 'all=true includes text below the window');
   lacks(whole, 'hunter2', 'still no password value');
   lacks(whole, 'HIDDEN-BY-DISPLAY', 'still no hidden text');
+  lacks(whole, 'BLOCKED-SITE-TEXT', 'still nothing from the blocked frame');
+  lacks(text(await mcp.tool('page_text', { tab, all: true })), 'BLOCKED-SITE-TEXT', 'page_text leaves the blocked frame out too');
+  has(text(await mcp.tool('page_find', { tab, text: '차단된 버튼' })), 'No element or text on the page contains', 'and so does page_find');
   const sendRef = (out: string) => /button "보내기" \[(e\d+)\]/.exec(out)?.[1];
   check(sendRef(visible) !== undefined && sendRef(visible) === sendRef(whole), 'a ref stays the same between snapshots');
 
@@ -119,7 +160,7 @@ try {
   const part1 = text(await mcp.tool('page_text', { tab }));
   has(part1, '# 읽기 시험용 긴 글\n', 'article title is a heading');
   has(part1, 'FIRST-PARAGRAPH', 'first paragraph');
-  has(part1, '## 중간 제목\n\n- 첫째 항목\n- 둘째 항목', 'headings and list items keep their shape');
+  has(part1, '## 중간 제목\n\n- 첫째 항목\n- 둘째 항목\n  - 글 없는 항목 아래의 항목\n- 셋째 항목\n  - 셋째의 아래 항목\n', 'headings and list items keep their shape, nested items indented');
   has(part1, 'PARAGRAPH-1\n\n2번째 문단입니다.', 'paragraphs are separated');
   lacks(part1, 'SIDEBAR-NOISE', 'navigation, sidebar and footer are left out');
   const everything = text(await mcp.tool('page_text', { tab, all: true }));
@@ -141,6 +182,18 @@ try {
   const framed = text(await mcp.tool('page_text', { tab }));
   has(framed, `(text taken from the frame ${originA}/article.html)`, 'page_text says it read the frame');
   has(framed, 'FIRST-PARAGRAPH', 'and returns the article from inside the frame');
+
+  console.log('\nending up on a blocked site');
+  const landed = text(await mcp.tool('tab_navigate', { tab, url: `${originA}/to-blocked` }));
+  has(landed, `(not shown: blocked.localhost is blocked by the user's rules) | ${blocked}/secret.html`, 'a redirect to a blocked site is reported without the page title');
+  lacks(landed, 'SECRET-TITLE', 'the title is not given away');
+  const listed = text(await mcp.tool('tabs_list'));
+  lacks(listed, 'SECRET-TITLE', 'tabs_list does not give it away either');
+  for (const tool of ['page_snapshot', 'page_text', 'page_find']) {
+    const out = await mcp.tool(tool, { tab, text: 'x' });
+    check(out.isError === true && !text(out).includes('BLOCKED-SITE-TEXT'), `${tool} is refused there`, text(out));
+  }
+  has(text(await mcp.tool('tab_navigate', { tab, url: `${originA}/index.html` })), 'web-hands test page', 'the tab can still be taken somewhere allowed');
 
   console.log('\nrefusals');
   const file = await mcp.tool('tab_navigate', { tab, url: 'file:///etc/hosts' });

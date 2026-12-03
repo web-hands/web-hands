@@ -1,12 +1,12 @@
 // Native messaging host. Chrome starts it when the extension connects and stops it by closing stdin.
 // It relays calls from MCP servers (unix socket) to the extension (stdin/stdout) and writes the
 // activity log. stdout belongs to Chrome: never print to it.
-import { appendFileSync, chmodSync, mkdirSync, rmSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { frame, unframer } from '../shared/native.js';
-import { errorLogPath, logDir, socketPath } from '../shared/paths.js';
-import { isRecord, MAX_MESSAGE_BYTES, type ExtRequest, type Reply } from '../shared/protocol.js';
+import { errorLogPath, logDir, rulesPath, socketPath } from '../shared/paths.js';
+import { isRecord, MAX_MESSAGE_BYTES, type ExtRequest, type Reply, type RulesPush } from '../shared/protocol.js';
 
 type Pending = { socket: net.Socket; id: number; session: string; tool: string; url?: string; started: number };
 
@@ -28,6 +28,60 @@ function log(entry: Record<string, unknown>): void {
   const now = new Date();
   const day = now.toLocaleDateString('sv'); // YYYY-MM-DD in local time
   appendFileSync(join(logDir, `${day}.jsonl`), JSON.stringify({ ts: now.toISOString(), ...entry }) + '\n');
+}
+
+// ---- rules.json ---------------------------------------------------------------------------------
+//
+// The host is only a courier for the rules file: it hands the text to the extension, which decides
+// what is in force, and it writes one line when the extension says the user chose a level.
+// Nothing that arrives on the socket can reach these functions.
+
+let sentStamp: string | undefined;
+
+function rulesStamp(): string {
+  try {
+    const { mtimeMs, size } = statSync(rulesPath);
+    return `${mtimeMs}:${size}`;
+  } catch {
+    return 'none';
+  }
+}
+
+/** Sends the rules file to the extension if it changed since the last time. Called at start and before every call. */
+function pushRules(): void {
+  const stamp = rulesStamp();
+  if (stamp === sentStamp) return;
+  sentStamp = stamp;
+  let text: string | null = null;
+  if (stamp !== 'none') {
+    try {
+      text = readFileSync(rulesPath, 'utf8');
+    } catch {
+      text = ''; // unreadable: the extension treats it as an invalid file
+    }
+    if (Buffer.byteLength(text) > MAX_MESSAGE_BYTES / 2) text = '';
+  }
+  const push: RulesPush = { rules: { text, stamp } };
+  process.stdout.write(frame(push));
+}
+
+function saveRule(site: unknown, level: unknown): void {
+  if (typeof site !== 'string' || !/^(\*\.)?[a-z0-9.\-\[\]:]{1,253}$/.test(site)) return;
+  if (level !== 'block' && level !== 'read' && level !== 'write') return;
+  let data: Record<string, unknown> = { default: 'ask', sites: {} };
+  try {
+    data = JSON.parse(readFileSync(rulesPath, 'utf8'));
+  } catch (error) {
+    // No file yet: start one. A file that is there but broken is the user's to fix; do not overwrite it.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return log({ event: 'rules-not-saved', site, level, error: 'rules.json is not valid JSON' });
+  }
+  if (!isRecord(data)) return log({ event: 'rules-not-saved', site, level, error: 'rules.json is not an object' });
+  data.sites = { ...(isRecord(data.sites) ? data.sites : {}), [site]: level };
+  // Written beside the file and renamed over it, so a reader never sees half a file.
+  const draft = `${rulesPath}.${process.pid}.tmp`;
+  writeFileSync(draft, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  renameSync(draft, rulesPath);
+  pushRules();
 }
 
 function reply(socket: net.Socket, message: Reply): void {
@@ -88,6 +142,7 @@ function onClient(socket: net.Socket): void {
           ...(typeof url === 'string' ? { url } : {}),
           started: Date.now(),
         });
+        pushRules(); // the extension must judge this call by the rules as they are now
         const request: ExtRequest = { id: hostId, session, tool: message.tool, args: message.args };
         const framed = frame(request);
         if (framed.length > MAX_MESSAGE_BYTES) finish(hostId, { ok: false, error: 'Request is larger than 1 MB' });
@@ -100,7 +155,10 @@ function onClient(socket: net.Socket): void {
 }
 
 function onExtensionMessage(message: unknown): void {
-  if (!isRecord(message) || typeof message.id !== 'number') return;
+  if (!isRecord(message)) return;
+  if (isRecord(message.save)) return saveRule(message.save.site, message.save.level);
+  if (isRecord(message.event)) return log({ ...message.event, event: String(message.event.event ?? 'event') });
+  if (typeof message.id !== 'number') return;
   if (message.ok === true) finish(message.id, { ok: true, result: message.result });
   else finish(message.id, { ok: false, error: typeof message.error === 'string' ? message.error : 'Extension reported an error' });
 }
@@ -117,6 +175,7 @@ function listen(): void {
   rmSync(socketPath, { force: true }); // a file left over from a crash
   // The umask already keeps other users out; this drops the leftover execute bit so the mode is exactly 0600.
   net.createServer(onClient).listen(socketPath, () => chmodSync(socketPath, 0o600));
+  pushRules(); // before any call can arrive
   process.stdin.on('data', unframer(onExtensionMessage));
   process.stdin.on('end', shutdown);
   process.on('SIGTERM', shutdown);

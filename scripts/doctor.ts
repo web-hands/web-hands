@@ -47,6 +47,7 @@ if (check(registered !== undefined, 'Host is registered with Chrome', 'Run `npm 
 try {
   const status = (await call('status', {}, 5_000)) as Status;
   check(true, `Extension answered (web-hands ${status.extension}, ${status.browser.match(/Chrome\/[\d.]+/)?.[0] ?? 'Chrome'})`, '');
+  check(status.rules === 'ok', 'Extension has the site rules', status.rules ?? 'The extension is older than this build. Reload it in chrome://extensions.');
 } catch {
   check(
     false,

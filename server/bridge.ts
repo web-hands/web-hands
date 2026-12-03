@@ -53,7 +53,9 @@ function connect(): Promise<net.Socket> {
 }
 
 /** Runs one tool in the extension and returns its result. Rejects with a message meant for the model. */
-export async function call(tool: string, args: Args = {}, timeoutMs = 30_000): Promise<unknown> {
+// The limit leaves room for the user to answer two questions in Chrome (a rules change, then a new
+// site: up to 90 seconds each) and for the page to load.
+export async function call(tool: string, args: Args = {}, timeoutMs = 240_000): Promise<unknown> {
   const socket = await connect();
   const id = ++nextId;
   return new Promise((resolve, reject) => {

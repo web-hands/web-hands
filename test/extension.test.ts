@@ -1,128 +1,16 @@
 // Runs the real, bundled extension worker against a stand-in for Chrome's extension API.
 // The extension is the last point before a page is touched, so its checks are tested here directly.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
-import vm from 'node:vm';
-import type { ExtReply } from '../shared/protocol.js';
-import { built, until } from './helpers.js';
+import { EXTENSION_ID, loadExtension } from './fake-chrome.js';
 
-type Listener = (...args: any[]) => void;
-function event() {
-  const listeners: Listener[] = [];
-  return {
-    addListener: (listener: Listener) => void listeners.push(listener),
-    removeListener: (listener: Listener) => void listeners.splice(listeners.indexOf(listener), 1),
-    fire: (...args: unknown[]) => [...listeners].forEach((l) => l(...args)),
-    count: () => listeners.length,
-  };
-}
-
-function loadExtension() {
-  const connections: string[] = [];
-  const replies: ExtReply[] = [];
-  const port = { onMessage: event(), onDisconnect: event(), postMessage: (reply: ExtReply) => void replies.push(reply) };
-  const tabs = new Map<number, { id: number; url: string; title: string; active: boolean; status: string; groupId?: number }>();
-  const injections: { target: { tabId: number; allFrames?: boolean; frameIds?: number[] }; files?: string[]; func?: unknown; world?: string }[] = [];
-  const navigations: unknown[] = [];
-  const session: Record<string, unknown> = {};
-  let nextTabId = 100;
-  const onUpdated = event();
-  /** A tab loading a page: Chrome reports "loading", then "complete". */
-  const load = (id: number, url: string) => {
-    tabs.get(id)!.url = url;
-    onUpdated.fire(id, { status: 'loading' });
-    setTimeout(() => onUpdated.fire(id, { status: 'complete' }), 5);
-  };
-  const chrome = {
-    runtime: {
-      connectNative: (name: string) => (connections.push(name), port),
-      lastError: undefined as { message: string } | undefined,
-      onStartup: event(),
-      onInstalled: event(),
-      getManifest: () => ({ version: '0.1.0' }),
-    },
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
-    alarms: { create: async () => {}, onAlarm: event() },
-    tabs: {
-      create: async ({ url, active }: { url: string; active: boolean }) => {
-        const tab = { id: nextTabId++, url, title: '', active, status: 'complete' };
-        tabs.set(tab.id, tab);
-        return tab;
-      },
-      update: async (id: number, change: { url: string }) => {
-        navigations.push(change.url);
-        load(id, change.url);
-      },
-      onUpdated,
-      remove: async (id: number) => void tabs.delete(id),
-      group: async ({ tabIds, groupId = 500 + tabs.size }: { tabIds: number; groupId?: number }) => {
-        tabs.get(tabIds)!.groupId = groupId;
-        return groupId;
-      },
-      get: async (id: number) => {
-        const tab = tabs.get(id);
-        if (!tab) throw new Error(`No tab with id: ${id}`);
-        return tab;
-      },
-      onRemoved: event(),
-    },
-    tabGroups: { update: async () => {} },
-    scripting: {
-      // Stands in for the content scripts: answers as a page with one frame would.
-      executeScript: async (injection: (typeof injections)[number]) => {
-        injections.push(injection);
-        if (!injection.func) return [{ frameId: 0, result: null }];
-        const source = String(injection.func);
-        const frame = { token: 't', title: 'Fake page', url: tabs.get(injection.target.tabId)!.url, scroll: { y: 0, height: 100, viewport: 100 } };
-        if (source.includes('history.go')) {
-          const steps = (injection as unknown as { args: number[] }).args[0]!;
-          navigations.push(`history ${steps}`);
-          if (steps === -1) load(injection.target.tabId, 'https://a.example/'); // going forward finds nothing
-          return [{ frameId: 0, result: null }];
-        }
-        if (source.includes('.announce(')) return [{ frameId: 0, result: null }];
-        if (source.includes('__webHandsText')) return [{ frameId: 0, result: { title: frame.title, url: frame.url, text: 'Fake text', total: 9 } }];
-        if (source.includes('.link(')) {
-          // Link 1 leads to a web page, link 2 to a script, anything else is not a link.
-          const ref = (injection as unknown as { args: number[] }).args[0];
-          return [{ frameId: 0, result: ref === 1 ? { href: 'https://c.example/next' } : ref === 2 ? { href: 'javascript:alert(1)' } : { error: 'not a link' } }];
-        }
-        if (source.includes('.scroll(')) return [{ frameId: injection.target.frameIds?.[0] ?? 0, result: frame.scroll }];
-        return [{ frameId: 0, result: { ...frame, lines: [{ depth: 0, text: 'button "OK"', ref: 1 }] } }];
-      },
-    },
-    storage: {
-      session: {
-        get: async (key: string) => ({ [key]: structuredClone(session[key]) }),
-        set: async (items: Record<string, unknown>) => void Object.assign(session, structuredClone(items)),
-      },
-    },
-  };
-  vm.runInNewContext(readFileSync(built('extension/background.js'), 'utf8'), {
-    chrome,
-    URL, // web APIs: a bare vm context does not have them
-    setTimeout,
-    clearTimeout,
-    history: { go() {} },
-    navigator: { userAgent: 'Chrome/158.0.0.0 (test)' },
-    console: { log() {}, warn() {} },
-  });
-
-  let lastId = 0;
-  const callTool = async (sessionId: string, tool: string, args: Record<string, unknown> = {}) => {
-    const id = ++lastId;
-    port.onMessage.fire({ id, session: sessionId, tool, args });
-    await until(() => replies.some((reply) => reply.id === id), `a reply to ${tool}`);
-    // Copy out of the vm context so assertions compare plain objects from this realm.
-    return structuredClone(replies.find((reply) => reply.id === id)!);
-  };
-  return { chrome, port, tabs, connections, injections, navigations, onUpdated, callTool };
-}
+const OPEN = { 'a.example': 'read', 'b.example': 'read', 'c.example': 'read' };
 
 test('the extension connects to the host when it starts, and again after the connection drops', () => {
-  const { chrome, port, connections } = loadExtension();
+  const { chrome, port, connections, accessLevel } = loadExtension();
   assert.deepEqual(connections, ['com.web_hands.host']);
+  assert.equal(accessLevel(), 'TRUSTED_CONTEXTS', 'the rules in force are stored where content scripts cannot reach');
 
   chrome.alarms.onAlarm.fire();
   assert.equal(connections.length, 1, 'no second connection while one is open');
@@ -133,38 +21,42 @@ test('the extension connects to the host when it starts, and again after the con
   assert.equal(connections.length, 2);
 });
 
+test('nothing is allowed until the host has sent the rules', async () => {
+  const { tabs, windows, refusal, result } = loadExtension({ inForce: { default: 'read', sites: {} } });
+  for (const [tool, args] of [['tab_open', { url: 'https://a.example/' }], ['page_snapshot', { tab: 100 }]] as const) {
+    assert.match(await refusal('session-a', tool, args), /not ready|not one of this session/);
+  }
+  assert.equal(tabs.size, 0);
+  assert.equal(windows.size, 0);
+  assert.match((await result('session-a', 'status')).rules, /not received from the host/);
+});
+
 test('tab_open opens http(s) pages in the background and nothing else', async () => {
-  const { tabs, callTool } = loadExtension();
+  const { tabs, withRules, result, refusal } = loadExtension();
+  withRules(OPEN);
 
-  const opened = await callTool('session-a', 'tab_open', { url: 'https://example.com/' });
-  assert.equal(opened.ok, true);
-  assert.deepEqual([...tabs.values()], [{ id: 100, url: 'https://example.com/', title: '', active: false, status: 'complete', groupId: 501 }]);
+  assert.deepEqual(await result('session-a', 'tab_open', { url: 'https://a.example/' }), { id: 100, title: 'Title of https://a.example/', url: 'https://a.example/' });
+  assert.deepEqual({ ...tabs.get(100) }, { id: 100, url: 'https://a.example/', title: 'Title of https://a.example/', active: false, status: 'complete', groupId: 501 });
 
-  await callTool('session-a', 'tab_open', { url: 'https://example.com/2' });
-  await callTool('session-b', 'tab_open', { url: 'https://example.com/3' });
+  await result('session-a', 'tab_open', { url: 'https://a.example/2' });
+  await result('session-b', 'tab_open', { url: 'https://a.example/3' });
   assert.equal(tabs.get(101)!.groupId, 501, "a session's tabs share one tab group");
   assert.notEqual(tabs.get(102)!.groupId, 501, 'another session gets its own group');
-  tabs.delete(101);
-  tabs.delete(102);
 
-  for (const url of ['file:///etc/hosts', 'javascript:alert(1)', 'chrome://settings', 'data:text/html,hi', 'example.com', undefined]) {
-    const refused = await callTool('session-a', 'tab_open', { url });
-    assert.equal(refused.ok, false, `${String(url)} must be refused`);
+  for (const url of ['file:///etc/hosts', 'javascript:alert(1)', 'chrome://settings', 'data:text/html,hi', 'a.example', undefined]) {
+    await refusal('session-a', 'tab_open', { url });
   }
-  assert.equal(tabs.size, 1, 'a refused URL must not open a tab');
+  assert.equal(tabs.size, 3, 'a refused URL must not open a tab');
 });
 
 test('each session lists only the tabs it opened, and closed tabs drop out', async () => {
-  const { chrome, tabs, callTool } = loadExtension();
-  await callTool('session-a', 'tab_open', { url: 'https://a.example/' });
-  await callTool('session-a', 'tab_open', { url: 'https://a.example/2' });
-  await callTool('session-b', 'tab_open', { url: 'https://b.example/' });
+  const { chrome, tabs, withRules, result } = loadExtension();
+  withRules(OPEN);
+  await result('session-a', 'tab_open', { url: 'https://a.example/' });
+  await result('session-a', 'tab_open', { url: 'https://a.example/2' });
+  await result('session-b', 'tab_open', { url: 'https://b.example/' });
 
-  const list = async (session: string) => {
-    const reply = await callTool(session, 'tabs_list');
-    assert.equal(reply.ok, true);
-    return (reply as { result: { url: string }[] }).result.map((tab) => tab.url);
-  };
+  const list = async (session: string) => (await result(session, 'tabs_list')).map((tab: { url: string }) => tab.url);
   assert.deepEqual(await list('session-a'), ['https://a.example/', 'https://a.example/2']);
   assert.deepEqual(await list('session-b'), ['https://b.example/']);
   assert.deepEqual(await list('session-c'), []);
@@ -177,14 +69,16 @@ test('each session lists only the tabs it opened, and closed tabs drop out', asy
 });
 
 test('an unknown tool is refused', async () => {
-  const { callTool } = loadExtension();
-  const reply = await callTool('session-a', 'run_javascript', { code: 'alert(1)' });
-  assert.deepEqual(reply, { id: 1, ok: false, error: 'Unknown tool: run_javascript' });
+  const { withRules, refusal } = loadExtension();
+  withRules(OPEN);
+  assert.equal(await refusal('session-a', 'run_javascript', { code: 'alert(1)' }), 'Unknown tool: run_javascript');
+  assert.equal(await refusal('session-a', 'save', { site: 'evil.example', level: 'write' }), 'Unknown tool: save', 'no call can change the rules');
 });
 
-test("a session cannot read, move or close a tab it did not open", async () => {
-  const { tabs, injections, navigations, callTool } = loadExtension();
-  await callTool('session-a', 'tab_open', { url: 'https://a.example/' });
+test('a session cannot read, move or close a tab it did not open', async () => {
+  const { tabs, injections, navigations, withRules, result, refusal } = loadExtension();
+  withRules({ ...OPEN, 'mail.example': 'read', 'evil.example': 'read' });
+  await result('session-a', 'tab_open', { url: 'https://a.example/' });
   // Tab 7 stands for a tab the user opened themselves: Chrome knows it, web-hands does not.
   tabs.set(7, { id: 7, url: 'https://mail.example/inbox', title: 'Inbox', active: true, status: 'complete' });
 
@@ -198,8 +92,7 @@ test("a session cannot read, move or close a tab it did not open", async () => {
       ['tab_navigate', { ref: 'e1' }],
       ['tab_close', {}],
     ] as const) {
-      const reply = await callTool('session-b', tool, { tab, ...args });
-      assert.equal(reply.ok, false, `${tool} on tab ${String(tab)} must be refused`);
+      await refusal('session-b', tool, { tab, ...args });
     }
   }
   assert.deepEqual(injections, [], 'no script was injected anywhere');
@@ -207,56 +100,313 @@ test("a session cannot read, move or close a tab it did not open", async () => {
   assert.deepEqual([...tabs.keys()], [100, 7], 'no tab was closed');
 });
 
-test('page tools read only http(s) pages, and only in the isolated world', async () => {
-  const { tabs, injections, callTool } = loadExtension();
-  await callTool('session-a', 'tab_open', { url: 'https://a.example/' });
+test('page tools read only http(s) pages, pinned to the documents checked, in the isolated world', async () => {
+  const { tabs, frames, injections, withRules, result, refusal } = loadExtension();
+  withRules(OPEN);
+  await result('session-a', 'tab_open', { url: 'https://a.example/' });
+  frames.set(100, [{ frameId: 8, parentFrameId: 0, url: 'https://b.example/widget' }]);
 
-  const snapshot = await callTool('session-a', 'page_snapshot', { tab: 100 });
-  assert.deepEqual(snapshot, {
-    id: 2,
-    ok: true,
-    result: { title: 'Fake page', url: 'https://a.example/', scroll: { y: 0, height: 100, viewport: 100 }, lines: [{ depth: 0, text: 'button "OK"', ref: 'e1' }] },
+  assert.deepEqual(await result('session-a', 'page_snapshot', { tab: 100 }), {
+    title: 'Fake page',
+    url: 'https://a.example/',
+    scroll: { y: 0, height: 100, viewport: 100 },
+    lines: [
+      { depth: 0, text: 'button "in https://a.example/"', ref: 'e1' },
+      { depth: 0, text: 'frame (position on the page unknown) https://b.example/widget' },
+      { depth: 1, text: 'button "in https://b.example/widget"', ref: 'f8e1' },
+    ],
   });
-  assert.equal((await callTool('session-a', 'page_text', { tab: 100 })).ok, true);
-  assert.equal((await callTool('session-a', 'page_scroll', { tab: 100, ref: 'f8e3' })).ok, true);
-  assert.equal((await callTool('session-a', 'page_scroll', { tab: 100, ref: 'e3); alert(1' })).ok, false);
+  assert.equal((await result('session-a', 'page_text', { tab: 100 })).text, 'text of https://a.example/');
+  await result('session-a', 'page_scroll', { tab: 100, ref: 'f8e3' });
+  await refusal('session-a', 'page_scroll', { tab: 100, ref: 'e3); alert(1' });
+  await refusal('session-a', 'page_scroll', { tab: 100, ref: 'f9e1' });
 
   assert.deepEqual(
     injections.map((injection) => injection.files?.[0] ?? 'call'),
     ['snapshot.js', 'call', 'call', 'text.js', 'call', 'snapshot.js', 'call'],
   );
-  assert.deepEqual(structuredClone(injections.at(-1)!.target), { tabId: 100, frameIds: [8] }, 'a ref in a child frame is handled in that frame');
-  for (const injection of injections) assert.equal(injection.world, undefined, 'scripts must not run in the page\'s own world');
+  assert.deepEqual(structuredClone(injections[0].target), { tabId: 100, documentIds: ['doc-100-0', 'doc-100-8'] });
+  assert.deepEqual(structuredClone(injections.at(-1).target), { tabId: 100, documentIds: ['doc-100-8'] }, 'a ref in a child frame is handled in that frame');
+  for (const injection of injections) {
+    assert.equal(injection.world, undefined, "scripts must not run in the page's own world");
+    assert.equal(injection.target.allFrames, undefined, 'scripts go to named documents, never to "all frames"');
+  }
 
-  // The tab ends up somewhere that is not a web page (a redirect, or the user typed an address).
+  // The tab ends up somewhere that is not a web page.
   injections.length = 0;
-  for (const url of ['chrome://settings/', 'file:///etc/hosts', 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/x.html', 'about:blank']) {
+  for (const url of ['chrome://settings/', 'file:///etc/hosts', `chrome-extension://${EXTENSION_ID}/confirm.html`, 'about:blank']) {
     tabs.get(100)!.url = url;
-    for (const tool of ['page_snapshot', 'page_text', 'page_scroll']) {
-      assert.equal((await callTool('session-a', tool, { tab: 100, to: 'down' })).ok, false, `${tool} on ${url} must be refused`);
-    }
+    for (const tool of ['page_snapshot', 'page_text', 'page_scroll']) await refusal('session-a', tool, { tab: 100, to: 'down' });
   }
   assert.deepEqual(injections, []);
 });
 
 test('tab_navigate goes only to http(s) URLs', async () => {
-  const { navigations, onUpdated, callTool } = loadExtension();
-  await callTool('session-a', 'tab_open', { url: 'https://a.example/' });
+  const { navigations, onUpdated, withRules, result, refusal } = loadExtension();
+  withRules(OPEN);
+  await result('session-a', 'tab_open', { url: 'https://a.example/' });
 
-  assert.deepEqual((await callTool('session-a', 'tab_navigate', { tab: 100, url: 'https://b.example/' }) as { result: unknown }).result, { id: 100, title: '', url: 'https://b.example/' });
-  assert.deepEqual((await callTool('session-a', 'tab_navigate', { tab: 100, to: 'back' }) as { result: unknown }).result, { id: 100, title: '', url: 'https://a.example/' });
-  assert.deepEqual(await callTool('session-a', 'tab_navigate', { tab: 100, to: 'forward' }), { id: 4, ok: false, error: "There is no page to go forward to in this tab's history." });
-  for (const url of ['file:///etc/hosts', 'javascript:alert(1)', 'chrome://settings', 'b.example']) {
-    assert.equal((await callTool('session-a', 'tab_navigate', { tab: 100, url })).ok, false, `${url} must be refused`);
-  }
-  assert.equal((await callTool('session-a', 'tab_navigate', { tab: 100 })).ok, false);
+  assert.equal((await result('session-a', 'tab_navigate', { tab: 100, url: 'https://b.example/' })).url, 'https://b.example/');
+  assert.equal((await result('session-a', 'tab_navigate', { tab: 100, to: 'back' })).url, 'https://a.example/');
+  assert.equal(await refusal('session-a', 'tab_navigate', { tab: 100, to: 'forward' }), "There is no page to go forward to in this tab's history.");
+  for (const url of ['file:///etc/hosts', 'javascript:alert(1)', 'chrome://settings', 'b.example']) await refusal('session-a', 'tab_navigate', { tab: 100, url });
+  await refusal('session-a', 'tab_navigate', { tab: 100 });
 
   // Following a link: its address is read from the page and checked like any other.
-  assert.deepEqual((await callTool('session-a', 'tab_navigate', { tab: 100, ref: 'e1' }) as { result: unknown }).result, { id: 100, title: '', url: 'https://c.example/next' });
-  for (const ref of ['e2', 'e3', 'nonsense']) assert.equal((await callTool('session-a', 'tab_navigate', { tab: 100, ref })).ok, false, `${ref} must be refused`);
+  assert.equal((await result('session-a', 'tab_navigate', { tab: 100, ref: 'e1' })).url, 'https://c.example/next');
+  for (const ref of ['e2', 'e3', 'nonsense']) await refusal('session-a', 'tab_navigate', { tab: 100, ref });
   assert.deepEqual(navigations, ['https://b.example/', 'history -1', 'history 1', 'https://c.example/next']);
   assert.equal(onUpdated.count(), 0, 'no listener is left behind');
 
-  assert.equal((await callTool('session-a', 'tab_close', { tab: 100 })).ok, true);
-  assert.deepEqual((await callTool('session-a', 'tabs_list') as { result: unknown }).result, []);
+  assert.deepEqual(await result('session-a', 'tab_close', { tab: 100 }), { id: 100 });
+  assert.deepEqual(await result('session-a', 'tabs_list'), []);
 });
+
+// ---- Site rules ------------------------------------------------------------------------------------
+
+test('a blocked site cannot be opened, navigated to, or reached through a link, and nobody is asked', async () => {
+  const { tabs, windows, links, navigations, withRules, result, refusal } = loadExtension();
+  withRules({ 'a.example': 'read', 'bank.example': 'block', '*.bank.example': 'block' }, 'read');
+  links.set(5, 'https://www.bank.example/transfer');
+
+  assert.match(await refusal('session-a', 'tab_open', { url: 'https://bank.example/' }), /Blocked by the user's rules: bank\.example/);
+  await refusal('session-a', 'tab_open', { url: 'https://BANK.example./login' });
+  await refusal('session-a', 'tab_open', { url: 'https://chromewebstore.google.com/' });
+  assert.equal(tabs.size, 0, 'no tab was opened');
+
+  await result('session-a', 'tab_open', { url: 'https://a.example/' });
+  await refusal('session-a', 'tab_navigate', { tab: 100, url: 'https://www.bank.example/' });
+  await refusal('session-a', 'tab_navigate', { tab: 100, ref: 'e5' });
+  assert.deepEqual(navigations, []);
+  assert.equal(windows.size, 0, 'a blocked site is refused without asking');
+});
+
+test('a site the user has not decided about is asked about once, and the answer is kept', async () => {
+  const { tabs, windows, local, withRules, startTool, result, refusal, question, answer, closeWindow, saved, events } = loadExtension();
+  withRules({});
+
+  // Closing the window refuses this request and decides nothing.
+  let call = startTool('session-a', 'tab_open', { url: 'https://new.example/page?q=1' });
+  assert.deepEqual((await question()).prompt, { kind: 'site', host: 'new.example', url: 'https://new.example/page?q=1' });
+  assert.equal(tabs.size, 0, 'nothing opens while the question is open');
+  await closeWindow();
+  assert.match((await call as { error: string }).error, /did not allow new\.example/);
+  assert.deepEqual(saved(), []);
+  assert.equal(windows.size, 0);
+
+  // Two calls for the same site share one window. "Read" lets both through and is saved.
+  call = startTool('session-a', 'tab_open', { url: 'https://new.example/' });
+  const second = startTool('session-b', 'tab_open', { url: 'https://new.example/other' });
+  await question();
+  await sleep(20);
+  assert.equal(windows.size, 1);
+  await answer('read');
+  assert.equal((await call).ok, true);
+  assert.equal((await second).ok, true);
+  assert.deepEqual(saved(), [{ site: 'new.example', level: 'read' }]);
+  assert.deepEqual(local.inForce, { default: 'ask', sites: { 'new.example': 'read' } });
+
+  // Decided: no more questions for that site.
+  await result('session-a', 'tab_open', { url: 'https://new.example/again' });
+  assert.equal(windows.size, 0);
+
+  // "Block" is saved too.
+  call = startTool('session-a', 'tab_open', { url: 'https://other.example/' });
+  await answer('block');
+  assert.match((await call as { error: string }).error, /The user blocked other\.example/);
+  assert.match(await refusal('session-a', 'tab_open', { url: 'https://other.example/' }), /Blocked by the user's rules/);
+  assert.deepEqual(saved().at(-1), { site: 'other.example', level: 'block' });
+  assert.equal(windows.size, 0);
+  assert.deepEqual(events().map((event) => `${event.site}: ${event.answer}`), ['new.example: no answer', 'new.example: read', 'other.example: block']);
+});
+
+test('only the confirmation window itself can answer a question', async () => {
+  const { tabs, onMessage, withRules, startTool, question, saved } = loadExtension();
+  withRules({});
+  const call = startTool('session-a', 'tab_open', { url: 'https://new.example/' });
+  const { id } = await question();
+  const page = `chrome-extension://${EXTENSION_ID}/confirm.html#${id}`;
+
+  const forged: [unknown, { id?: string; url?: string }][] = [
+    [{ id, type: 'answer', answer: 'write' }, { id: EXTENSION_ID, url: 'https://new.example/' }], // a content script inside a web page
+    [{ id, type: 'answer', answer: 'write' }, { id: EXTENSION_ID, url: `chrome-extension://${EXTENSION_ID}/confirm.html.evil.example/` }],
+    [{ id, type: 'answer', answer: 'write' }, { id: 'ffffffffffffffffffffffffffffffff', url: page }], // another extension
+    [{ id, type: 'answer', answer: 'write' }, { id: EXTENSION_ID }],
+    [{ id: 'wrong-id', type: 'answer', answer: 'write' }, { id: EXTENSION_ID, url: page }],
+    [{ id, type: 'answer', answer: 'auto' }, { id: EXTENSION_ID, url: page }], // not one of the buttons
+    [{ id, type: 'answer', answer: 'approve' }, { id: EXTENSION_ID, url: page }], // a button of the other kind of question
+    [null, { id: EXTENSION_ID, url: page }],
+  ];
+  for (const [message, sender] of forged) onMessage.fire(message, sender, () => {});
+  await sleep(30);
+  assert.equal(tabs.size, 0, 'the question is still open and nothing was opened');
+  assert.deepEqual(saved(), []);
+
+  onMessage.fire({ id, type: 'answer', answer: 'read' }, { id: EXTENSION_ID, url: page }, () => {});
+  assert.equal((await call).ok, true);
+});
+
+test('a change to rules.json that gives more permission waits for approval; one that takes away applies at once', async () => {
+  const { windows, local, pushRules, startTool, result, refusal, question, answer, events } = loadExtension();
+  pushRules({ default: 'ask', sites: { 'blog.example': 'read' } }, 'v1');
+
+  // The agent edited the file. Its next call waits behind the approval window.
+  const call = startTool('session-a', 'tab_open', { url: 'https://blog.example/' });
+  assert.deepEqual((await question()).prompt, { kind: 'rules', changes: [{ site: 'blog.example', from: 'ask', to: 'read' }] });
+  await sleep(20);
+  assert.deepEqual(local.inForce, { default: 'ask', sites: { 'blog.example': 'ask' } }, 'not in force yet');
+  await answer('approve');
+  assert.equal((await call).ok, true);
+  assert.deepEqual(local.inForce, { default: 'ask', sites: { 'blog.example': 'read' } });
+
+  // Taking permission away needs no approval.
+  pushRules({ default: 'ask', sites: { 'blog.example': 'block' } }, 'v2');
+  assert.match(await refusal('session-a', 'page_snapshot', { tab: 100 }), /Blocked by the user's rules: blog\.example/);
+  assert.equal(windows.size, 0);
+
+  // Putting it back is a raise again, because what counts is what is in force now.
+  pushRules({ default: 'ask', sites: { 'blog.example': 'read' } }, 'v3');
+  const again = startTool('session-a', 'page_snapshot', { tab: 100 });
+  assert.deepEqual((await question()).prompt.changes, [{ site: 'blog.example', from: 'block', to: 'read' }]);
+  await answer('reject');
+  assert.match((await again as { error: string }).error, /Blocked by the user's rules/);
+  assert.deepEqual(local.inForce, { default: 'ask', sites: { 'blog.example': 'block' } });
+
+  // A rejected version of the file is not asked about again...
+  pushRules({ default: 'ask', sites: { 'blog.example': 'read' } }, 'v3');
+  await refusal('session-a', 'page_snapshot', { tab: 100 });
+  assert.equal(windows.size, 0);
+  // ...until the file is saved again.
+  pushRules({ default: 'ask', sites: { 'blog.example': 'read' } }, 'v4');
+  const third = startTool('session-a', 'page_snapshot', { tab: 100 });
+  await answer('approve');
+  assert.equal((await third).ok, true);
+
+  assert.deepEqual(events().map((event) => event.event), ['rules-raise', 'rules-lowered', 'rules-raise', 'rules-raise']);
+  assert.equal((await result('session-a', 'status')).rules, 'ok');
+});
+
+test('a change that mixes raising and lowering: the lowering holds even if the raise is rejected, and across a worker restart', async () => {
+  const local: Record<string, unknown> = { inForce: { default: 'ask', sites: { 'a.example': 'write', 'b.example': 'read' } } };
+  let extension = loadExtension(local);
+  extension.pushRules({ sites: { 'a.example': 'read', 'b.example': 'auto', '*.c.example': 'write' }, default: 'read' }, 'mixed');
+  const { prompt } = await extension.question();
+  assert.deepEqual(prompt.changes, [
+    { site: 'default', from: 'ask', to: 'read' },
+    { site: 'b.example', from: 'read', to: 'auto' },
+    { site: '*.c.example', from: 'ask', to: 'write' },
+  ]);
+  await extension.answer('reject');
+  await sleep(20);
+  assert.deepEqual(local.inForce, { default: 'ask', sites: { 'a.example': 'read', 'b.example': 'read', '*.c.example': 'ask' } });
+
+  // The worker restarts (Chrome does this at will) and the host sends the same file again.
+  extension = loadExtension(local);
+  extension.pushRules({ sites: { 'a.example': 'read', 'b.example': 'auto', '*.c.example': 'write' }, default: 'read' }, 'mixed');
+  assert.equal((await extension.result('session-a', 'tab_open', { url: 'https://a.example/' })).url, 'https://a.example/');
+  assert.equal(extension.windows.size, 0, 'the rejected change is not asked about again');
+  assert.deepEqual(local.inForce, { default: 'ask', sites: { 'a.example': 'read', 'b.example': 'read', '*.c.example': 'ask' } });
+
+  // Restoring a.example to write is a raise from what is in force.
+  extension.pushRules({ sites: { 'a.example': 'write', 'b.example': 'read' } }, 'restore');
+  assert.deepEqual((await extension.question()).prompt.changes, [{ site: 'a.example', from: 'read', to: 'write' }]);
+  await extension.answer('approve');
+  await sleep(20);
+  assert.deepEqual(local.inForce, { default: 'ask', sites: { 'a.example': 'write', 'b.example': 'read' } });
+});
+
+test('an invalid rules file changes nothing, and a missing one allows nothing', async () => {
+  const local: Record<string, unknown> = { inForce: { default: 'ask', sites: { 'a.example': 'read', 'bank.example': 'block' } } };
+  const { pushRules, result, refusal, question, answer } = loadExtension(local);
+
+  for (const text of ['{ not json', '{"default":"auto"}', '{"sites":{"https://a.example":"write"}}', '']) {
+    pushRules(text);
+    assert.match((await result('session-a', 'status')).rules, /not valid and is being ignored/);
+    assert.equal((await result('session-a', 'tab_open', { url: 'https://a.example/' })).url, 'https://a.example/');
+    await refusal('session-a', 'tab_open', { url: 'https://bank.example/' });
+  }
+  assert.deepEqual(local.inForce, { default: 'ask', sites: { 'a.example': 'read', 'bank.example': 'block' } });
+
+  pushRules(null); // rules.json was deleted
+  // Losing a block line is a raise like any other: the block stays until the user says otherwise.
+  assert.deepEqual((await question()).prompt.changes, [{ site: 'bank.example', from: 'block', to: 'ask' }]);
+  assert.deepEqual(local.inForce, { default: 'ask', sites: { 'a.example': 'ask', 'bank.example': 'block' } }, 'allowances are gone at once, blocks stay');
+  await answer('reject');
+  await refusal('session-a', 'tab_open', { url: 'https://bank.example/' });
+});
+
+test('a tab that ends up on a site that is not allowed gives away nothing about it', async () => {
+  const { redirects, windows, tabs, injections, withRules, startTool, result, refusal, question, closeWindow } = loadExtension();
+  withRules({ 'a.example': 'read', 'bank.example': 'block' });
+  redirects.set('https://a.example/go', 'https://bank.example/account');
+  redirects.set('https://a.example/out', 'https://unknown.example/landing');
+
+  // A redirect to a blocked site: the tab is there, but its title is not reported and it cannot be read.
+  const hidden = { id: 100, title: '', url: 'https://bank.example/account', hidden: "bank.example is blocked by the user's rules" };
+  assert.deepEqual(await result('session-a', 'tab_open', { url: 'https://a.example/go' }), hidden);
+  assert.deepEqual(await result('session-a', 'tabs_list'), [hidden]);
+  for (const tool of ['page_snapshot', 'page_text', 'page_scroll']) assert.match(await refusal('session-a', tool, { tab: 100, to: 'down' }), /Blocked by the user's rules/);
+  await refusal('session-a', 'tab_navigate', { tab: 100, to: 'back' });
+  await refusal('session-a', 'tab_navigate', { tab: 100, ref: 'e1' });
+  assert.deepEqual(injections, []);
+  assert.equal(windows.size, 0);
+
+  // A redirect to a site the user has not decided about: they are asked, and "no" hides it the same way.
+  const call = startTool('session-a', 'tab_navigate', { tab: 100, url: 'https://a.example/out' });
+  assert.equal((await question()).prompt.host, 'unknown.example');
+  await closeWindow();
+  assert.deepEqual((await call as { result: unknown }).result, { id: 100, title: '', url: 'https://unknown.example/landing', hidden: 'unknown.example has not been allowed by the user' });
+
+  // The user's own navigation can also take a tab somewhere else; the next read is judged by where it is now.
+  tabs.get(100)!.url = 'https://a.example/';
+  assert.equal((await result('session-a', 'page_snapshot', { tab: 100 })).url, 'https://a.example/');
+});
+
+test('frames from sites that are not allowed are left out, with everything inside them, and nobody is asked', async () => {
+  const { frames, injections, windows, withRules, result } = loadExtension();
+  withRules({ 'a.example': 'read', 'ok.example': 'read', 'bank.example': 'block' });
+  await result('session-a', 'tab_open', { url: 'https://a.example/' });
+  frames.set(100, [
+    { frameId: 1, parentFrameId: 0, url: 'https://ok.example/widget' },
+    { frameId: 2, parentFrameId: 0, url: 'https://bank.example/balance' },
+    { frameId: 3, parentFrameId: 2, url: 'https://ok.example/inside-bank' },
+    { frameId: 4, parentFrameId: 0, url: 'https://undecided.example/ad' },
+    { frameId: 5, parentFrameId: 0, url: 'about:blank' },
+    { frameId: 6, parentFrameId: 2, url: 'about:srcdoc' },
+    { frameId: 7, parentFrameId: 0, url: `chrome-extension://ffffffffffffffffffffffffffffffff/panel.html` },
+    // Chrome listed this frame on an allowed site, but by the time it is read it has moved on.
+    { frameId: 8, parentFrameId: 0, url: 'https://ok.example/moved', reports: 'https://bank.example/secret' },
+  ]);
+
+  const snapshot = await result('session-a', 'page_snapshot', { tab: 100, all: true });
+  assert.deepEqual(structuredClone(injections[0].target.documentIds), ['doc-100-0', 'doc-100-1', 'doc-100-5', 'doc-100-8']);
+  assert.deepEqual(snapshot.lines.map((line: { text: string }) => line.text).filter((text: string) => text.startsWith('button')), [
+    'button "in https://a.example/"',
+    'button "in https://ok.example/widget"',
+    'button "in about:blank"',
+  ]);
+  assert.deepEqual(snapshot.skipped, ['bank.example', 'undecided.example']);
+  assert.doesNotMatch(JSON.stringify(snapshot), /balance|inside-bank|secret|moved/);
+
+  const text = await result('session-a', 'page_text', { tab: 100 });
+  assert.deepEqual(text.skipped, ['bank.example', 'undecided.example']);
+  assert.doesNotMatch(JSON.stringify(text), /balance|inside-bank|secret|moved/);
+  assert.equal(windows.size, 0, 'embedded sites do not open questions');
+});
+
+test('a page whose frames change under the reader is read on the second try', async () => {
+  const { chrome, injections, withRules, result } = loadExtension();
+  withRules({ 'a.example': 'read' });
+  await result('session-a', 'tab_open', { url: 'https://a.example/' });
+
+  // The first script sent fails, as it does when a targeted document has just been replaced.
+  const inject = chrome.scripting.executeScript;
+  let failures = 1;
+  chrome.scripting.executeScript = async (injection: any) => {
+    if (failures-- > 0) throw new Error('No document with id doc-100-9 in tab with id 100');
+    return inject(injection);
+  };
+  assert.equal((await result('session-a', 'page_snapshot', { tab: 100 })).url, 'https://a.example/');
+  assert.equal(injections.length, 3);
+});
+

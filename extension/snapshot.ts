@@ -105,6 +105,18 @@ function state(el: Element): string {
   return out;
 }
 
+/** For a link with no text to go by (an icon, a picture): where it leads, shortened. */
+function destination(el: Element): string {
+  if (!(el instanceof HTMLAnchorElement) || name(el) !== '') return '';
+  try {
+    const url = new URL(el.href);
+    const where = (url.host === location.host ? '' : url.host) + decodeURIComponent(url.pathname + url.search);
+    return ` to ${quote(where.length > 80 ? `${where.slice(0, 80)}…` : where)}`;
+  } catch {
+    return '';
+  }
+}
+
 function install(): Api {
   const state_: State = { token: crypto.randomUUID(), nextRef: 1, refs: new WeakMap(), elements: new Map(), children: new WeakMap() };
 
@@ -148,7 +160,7 @@ function install(): Api {
         // The label's text is already the name of its control, so only what is inside it is listed.
         for (const inner of el.querySelectorAll(INTERACTIVE)) visit(inner, depth);
       } else if (el.matches(INTERACTIVE)) {
-        if (shown(el)) lines.push({ depth, text: `${role(el)} ${quote(name(el))}${state(el)}`, ref: refFor(el) });
+        if (shown(el)) lines.push({ depth, text: `${role(el)} ${quote(name(el))}${state(el)}${destination(el)}`, ref: refFor(el) });
       } else if (/^H[1-6]$/.test(el.tagName)) {
         if (shown(el)) lines.push({ depth, text: `heading ${quote(squash(plain(el), 200))} (${el.tagName.toLowerCase()})` });
         for (const inner of el.querySelectorAll(INTERACTIVE)) visit(inner, depth + 1);

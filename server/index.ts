@@ -19,7 +19,7 @@ async function answer(run: () => Promise<string>) {
   }
 }
 
-const tabLine = (tab: TabInfo) => `tab ${tab.id}: ${tab.title || '(no title)'} | ${tab.url}`;
+const tabLine = (tab: TabInfo) => `tab ${tab.id}: ${tab.hidden ? `(not shown: ${tab.hidden})` : tab.title || '(no title)'} | ${tab.url}`;
 const tab = z.number().int().describe('Tab id from tab_open or tabs_list');
 const readOnly = { readOnlyHint: true, openWorldHint: true };
 
@@ -42,7 +42,9 @@ function createServer(): McpServer {
   server.registerTool(
     'tab_open',
     {
-      description: "Open an http(s) URL in a new background tab of the user's Chrome and wait for it to load. Returns the tab id.",
+      description:
+        "Open an http(s) URL in a new background tab of the user's Chrome and wait for it to load. Returns the tab id. " +
+        'The user decides which sites may be used: a site they have not decided about opens a question in Chrome and this call waits for the answer; a blocked site is refused.',
       inputSchema: z.object({ url: z.string().describe('Absolute URL, e.g. https://example.com') }),
       annotations: { readOnlyHint: false, openWorldHint: true },
     },

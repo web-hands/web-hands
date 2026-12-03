@@ -34,6 +34,9 @@ function clipLines(lines: string[], budget: number): { kept: string[]; dropped: 
   return { kept, dropped: lines.length - kept.length };
 }
 
+const skippedNote = (sites: string[] | undefined) =>
+  sites?.length ? [`Frames from these sites were left out because the user's rules do not allow reading them: ${sites.join(', ')}.`] : [];
+
 function position(snapshot: PageSnapshot): string {
   const { y, height, viewport } = snapshot.scroll;
   return `showing ${y}–${Math.min(y + viewport, height)} of ${height}px`;
@@ -46,6 +49,7 @@ export function renderSnapshot(snapshot: PageSnapshot, all: boolean, id: string)
   if (kept.length === 0 && dropped === 0) notes.push('Nothing to show here. The page may be empty or still loading.');
   if (dropped > 0) notes.push(`Cut off: ${dropped} more lines did not fit. Use page_find to search, or page_scroll and take a snapshot of the visible part.`);
   else if (!all && snapshot.scroll.y + snapshot.scroll.viewport < snapshot.scroll.height) notes.push('There is more below. Use page_scroll, page_find, or page_snapshot with all=true.');
+  notes.push(...skippedNote(snapshot.skipped));
   return [untrusted([...head, '', ...kept].join('\n'), id), ...notes].join('\n');
 }
 
@@ -59,6 +63,7 @@ export function renderFind(snapshot: PageSnapshot, query: string, id: string): s
     untrusted([`page: ${snapshot.title}`, `url: ${snapshot.url}`, '', ...kept].join('\n'), id),
     ...(more > 0 || dropped > 0 ? [`${more} more matches not shown. Use a more specific search.`] : []),
     'Matches may be off screen. page_scroll with a ref brings one into view.',
+    ...skippedNote(snapshot.skipped),
   ].join('\n');
 }
 
@@ -84,5 +89,5 @@ export function renderText(page: PageText, start: number, all: boolean, id: stri
   if (!all && start === 0 && page.total > page.text.length * 2) {
     notes.push(`This is the part that looks like the main article: ${page.text.length} of the page's ${page.total} characters. If something is missing, call page_text with all=true.`);
   }
-  return [untrusted([...head, '', body].join('\n'), id), ...notes].join('\n');
+  return [untrusted([...head, '', body].join('\n'), id), ...notes, ...skippedNote(page.skipped)].join('\n');
 }

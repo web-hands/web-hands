@@ -1,0 +1,215 @@
+// A stand-in for Chrome's extension API, enough to run the real, bundled service worker in Node.
+// Tests drive it the way Chrome and the native host would.
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import type { ExtReply } from '../shared/protocol.js';
+import { built, until } from './helpers.js';
+
+type Listener = (...args: any[]) => void;
+function event() {
+  const listeners: Listener[] = [];
+  return {
+    addListener: (listener: Listener) => void listeners.push(listener),
+    removeListener: (listener: Listener) => void listeners.splice(listeners.indexOf(listener), 1),
+    fire: (...args: unknown[]) => [...listeners].forEach((l) => l(...args)),
+    count: () => listeners.length,
+  };
+}
+
+export const EXTENSION_ID = 'abcdefghijklmnopabcdefghijklmnop';
+const origin = `chrome-extension://${EXTENSION_ID}`;
+
+type Tab = { id: number; url: string; title: string; active: boolean; status: string; groupId?: number };
+export type FakeFrame = { frameId: number; parentFrameId: number; url: string; /** what the frame's own script says its address is, if different */ reports?: string };
+
+/** `local` is the extension's persistent storage: pass the same object again to model a worker restart. */
+export function loadExtension(local: Record<string, unknown> = {}) {
+  const connections: string[] = [];
+  const sent: any[] = []; // everything the worker posts to the native host
+  const port = { onMessage: event(), onDisconnect: event(), postMessage: (message: unknown) => void sent.push(structuredClone(message)) };
+  const tabs = new Map<number, Tab>();
+  const frames = new Map<number, FakeFrame[]>();
+  const redirects = new Map<string, string>();
+  const windows = new Map<number, string>();
+  const session: Record<string, unknown> = {};
+  const injections: any[] = [];
+  const navigations: unknown[] = [];
+  const onUpdated = event();
+  const onMessage = event();
+  const onWindowRemoved = event();
+  let accessLevel: unknown;
+  let nextTabId = 100;
+  let nextWindowId = 1;
+
+  const framesOf = (tabId: number) =>
+    [{ frameId: 0, parentFrameId: -1, url: tabs.get(tabId)!.url } as FakeFrame, ...(frames.get(tabId) ?? [])].map((frame) => ({ ...frame, documentId: `doc-${tabId}-${frame.frameId}` }));
+
+  /** A tab loading a page: Chrome reports "loading", then "complete". A redirect lands somewhere else. */
+  const load = (id: number, url: string) => {
+    const tab = tabs.get(id)!;
+    tab.url = redirects.get(url) ?? url;
+    tab.title = `Title of ${tab.url}`;
+    onUpdated.fire(id, { status: 'loading' });
+    setTimeout(() => onUpdated.fire(id, { status: 'complete' }), 5);
+  };
+
+  const store = (data: Record<string, unknown>) => ({
+    get: async (key: string) => ({ [key]: structuredClone(data[key]) }),
+    set: async (items: Record<string, unknown>) => void Object.assign(data, structuredClone(items)),
+  });
+
+  const chrome = {
+    runtime: {
+      id: EXTENSION_ID,
+      connectNative: (name: string) => (connections.push(name), port),
+      lastError: undefined as { message: string } | undefined,
+      onStartup: event(),
+      onInstalled: event(),
+      onMessage,
+      getManifest: () => ({ version: '0.1.0' }),
+      getURL: (path: string) => `${origin}/${path}`,
+    },
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
+    alarms: { create: async () => {}, onAlarm: event() },
+    windows: {
+      create: async ({ url }: { url: string }) => {
+        const id = nextWindowId++;
+        windows.set(id, url);
+        return { id };
+      },
+      remove: async (id: number) => {
+        if (windows.delete(id)) onWindowRemoved.fire(id);
+      },
+      onRemoved: onWindowRemoved,
+    },
+    tabs: {
+      create: async ({ url, active }: { url: string; active: boolean }) => {
+        const tab: Tab = { id: nextTabId++, url: redirects.get(url) ?? url, title: '', active, status: 'complete' };
+        tab.title = `Title of ${tab.url}`;
+        tabs.set(tab.id, tab);
+        return tab;
+      },
+      get: async (id: number) => {
+        const tab = tabs.get(id);
+        if (!tab) throw new Error(`No tab with id: ${id}`);
+        return tab;
+      },
+      update: async (id: number, change: { url: string }) => {
+        navigations.push(change.url);
+        load(id, change.url);
+      },
+      onUpdated,
+      remove: async (id: number) => void tabs.delete(id),
+      group: async ({ tabIds, groupId = 500 + tabs.size }: { tabIds: number; groupId?: number }) => {
+        tabs.get(tabIds)!.groupId = groupId;
+        return groupId;
+      },
+      onRemoved: event(),
+    },
+    tabGroups: { update: async () => {} },
+    webNavigation: { getAllFrames: async ({ tabId }: { tabId: number }) => framesOf(tabId) },
+    scripting: {
+      // Stands in for the content scripts: each document that was targeted answers.
+      executeScript: async (injection: any) => {
+        injections.push(injection);
+        const tabId: number = injection.target.tabId;
+        const targeted = framesOf(tabId).filter((frame) => injection.target.documentIds.includes(frame.documentId));
+        const each = (result: (frame: FakeFrame) => unknown) => targeted.map((frame) => ({ frameId: frame.frameId, result: result(frame) }));
+        if (!injection.func) return each(() => null);
+        const source = String(injection.func);
+        const scroll = { y: 0, height: 100, viewport: 100 };
+        if (source.includes('history.go')) {
+          const steps: number = injection.args[0];
+          navigations.push(`history ${steps}`);
+          if (steps === -1) load(tabId, 'https://a.example/'); // going forward finds nothing
+          return each(() => null);
+        }
+        if (source.includes('.announce(')) return each(() => null);
+        if (source.includes('.link(')) {
+          const href = links.get(injection.args[0]);
+          return each(() => (href === undefined ? { error: 'not a link' } : { href }));
+        }
+        if (source.includes('.scroll(')) return each(() => scroll);
+        if (source.includes('__webHandsText')) return each((frame) => ({ title: 'Fake page', url: frame.reports ?? frame.url, text: `text of ${frame.url}`, total: 9 }));
+        return each((frame) => ({ token: `t${frame.frameId}`, title: 'Fake page', url: frame.reports ?? frame.url, scroll, lines: [{ depth: 0, text: `button "in ${frame.url}"`, ref: 1 }] }));
+      },
+    },
+    storage: {
+      session: store(session),
+      local: { ...store(local), setAccessLevel: async (options: { accessLevel: unknown }) => void (accessLevel = options.accessLevel) },
+    },
+  };
+  /** Where each link ref leads, for tab_navigate with a ref. */
+  const links = new Map<number, string>([
+    [1, 'https://c.example/next'],
+    [2, 'javascript:alert(1)'],
+  ]);
+
+  vm.runInNewContext(readFileSync(built('extension/background.js'), 'utf8'), {
+    chrome,
+    URL, // web APIs: a bare vm context does not have them
+    crypto,
+    setTimeout,
+    clearTimeout,
+    history: { go() {} },
+    navigator: { userAgent: 'Chrome/158.0.0.0 (test)' },
+    console: { log() {}, warn() {} },
+  });
+
+  let lastId = 0;
+  const replies = () => sent.filter((message): message is ExtReply => typeof message.id === 'number');
+  /** Sends a tool call as the host would, without waiting for the answer. */
+  const startTool = (sessionId: string, tool: string, args: Record<string, unknown> = {}) => {
+    const id = ++lastId;
+    port.onMessage.fire({ id, session: sessionId, tool, args });
+    return until(() => replies().some((reply) => reply.id === id), `a reply to ${tool}`).then(() => replies().find((reply) => reply.id === id)!);
+  };
+  const result = async (sessionId: string, tool: string, args: Record<string, unknown> = {}) => {
+    const reply = await startTool(sessionId, tool, args);
+    if (!reply.ok) throw new Error(reply.error);
+    return reply.result as any;
+  };
+  /** The reason a call was refused; fails the test if it was not. */
+  const refusal = async (sessionId: string, tool: string, args: Record<string, unknown> = {}) => {
+    const reply = await startTool(sessionId, tool, args);
+    if (reply.ok) throw new Error(`${tool} ${JSON.stringify(args)} was allowed, but must be refused`);
+    return reply.error;
+  };
+
+  /** rules.json arriving from the host. */
+  const pushRules = (rules: object | string | null, stamp = `stamp-${Math.random()}`) =>
+    port.onMessage.fire({ rules: { text: rules === null || typeof rules === 'string' ? rules : JSON.stringify(rules), stamp } });
+  /** Rules that are already in force and match the file: no question is asked. */
+  const withRules = (sites: Record<string, string>, fallback = 'ask') => {
+    local.inForce = { default: fallback, sites };
+    pushRules({ default: fallback, sites });
+  };
+
+  /** The question shown in the one open confirmation window, as its page would load it. */
+  const question = async (): Promise<{ id: string; prompt: any }> => {
+    await until(() => windows.size > 0, 'a confirmation window');
+    const url = [...windows.values()].at(-1)!;
+    const id = url.split('#')[1]!;
+    let prompt: unknown;
+    onMessage.fire({ id, type: 'load' }, { id: EXTENSION_ID, url }, (value: unknown) => (prompt = structuredClone(value)));
+    return { id, prompt };
+  };
+  /** Presses a button in the open confirmation window. */
+  const answer = async (choice: string) => {
+    const { id } = await question();
+    onMessage.fire({ id, type: 'answer', answer: choice }, { id: EXTENSION_ID, url: `${origin}/confirm.html#${id}` }, () => {});
+  };
+  /** The user closes the confirmation window without choosing. */
+  const closeWindow = async () => {
+    await question();
+    await chrome.windows.remove([...windows.keys()].at(-1)!);
+  };
+  const saved = () => sent.filter((message) => message.save).map((message) => message.save);
+  const events = () => sent.filter((message) => message.event).map((message) => message.event);
+
+  return {
+    chrome, port, tabs, frames, redirects, windows, connections, injections, navigations, onUpdated, onMessage, local, links,
+    startTool, result, refusal, pushRules, withRules, question, answer, closeWindow, saved, events,
+    accessLevel: () => accessLevel,
+  };
+}

@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { frame, unframer } from '../shared/native.js';
-import type { ExtReply, ExtRequest } from '../shared/protocol.js';
+import type { ExtNotice, ExtReply, ExtRequest, RulesPush } from '../shared/protocol.js';
 
 /** Repository root. Tests run from dist/test/. */
 export const root = new URL('../../', import.meta.url);
@@ -57,12 +57,21 @@ export async function startServer(dir: string) {
 }
 
 /** Starts the native host with `extension` playing the part of the Chrome extension. */
-export async function startHost(dir: string, extension: (request: ExtRequest) => unknown): Promise<ChildProcess> {
+export async function startHost(dir: string, extension: (request: ExtRequest) => unknown) {
   const child = run('host.mjs', dir);
+  /** Everything the host sent, in order: rules files as "rules", calls by their tool name. */
+  const received: string[] = [];
+  const rules: RulesPush['rules'][] = [];
   child.stdout!.on(
     'data',
     unframer((message) => {
+      if ('rules' in (message as object)) {
+        received.push('rules');
+        rules.push((message as RulesPush).rules);
+        return;
+      }
       const request = message as ExtRequest;
+      received.push(request.tool);
       let reply: ExtReply;
       try {
         reply = { id: request.id, ok: true, result: extension(request) };
@@ -73,5 +82,5 @@ export async function startHost(dir: string, extension: (request: ExtRequest) =>
     }),
   );
   await until(() => existsSync(join(dir, 'host.sock')), 'the host socket');
-  return child;
+  return { child, received, rules, notify: (notice: ExtNotice) => void child.stdin!.write(frame(notice)) };
 }

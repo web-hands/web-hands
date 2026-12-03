@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "rm -rf dist && tsc --noEmit && tsc -p tsconfig.build.json && esbuild host/index.ts --bundle --platform=node --format=esm --outfile=dist/host.mjs --log-level=warning && esbuild extension/background.ts extension/snapshot.ts extension/text.ts --bundle --format=iife --target=chrome120 --outdir=dist/extension --log-level=warning && cp extension/manifest.json dist/extension/",
+    "build": "rm -rf dist && tsc --noEmit && tsc -p tsconfig.build.json && esbuild host/index.ts --bundle --platform=node --format=esm --outfile=dist/host.mjs --log-level=warning && esbuild extension/background.ts extension/snapshot.ts extension/text.ts extension/confirm.ts --bundle --format=iife --target=chrome120 --outdir=dist/extension --log-level=warning && cp extension/manifest.json extension/confirm.html dist/extension/",
     "pretest": "npm run build",
     "test": "node --test \"dist/test/**/*.test.js\"",
     "setup": "npm run build && node dist/scripts/setup.js",

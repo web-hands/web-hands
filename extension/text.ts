@@ -3,43 +3,60 @@
 import { Readability } from '@mozilla/readability';
 import type { PageText } from '../shared/protocol.js';
 
-const BLOCKS = new Set(['P', 'DIV', 'LI', 'TR', 'BLOCKQUOTE', 'PRE', 'SECTION', 'ARTICLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'TABLE', 'FIGURE', 'FIGCAPTION', 'DT', 'DD']);
+const BLOCKS = new Set(['P', 'DIV', 'TR', 'BLOCKQUOTE', 'PRE', 'SECTION', 'ARTICLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TABLE', 'FIGURE', 'FIGCAPTION', 'DT', 'DD']);
 
 const NOT_TEXT = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'IFRAME', 'FRAME', 'SVG', 'svg', 'CANVAS', 'OBJECT', 'EMBED']);
 
+/** `depth` is how many lists we are inside; `fresh` is true right after a list marker, until the item's text starts. */
+type State = { depth: number; fresh: boolean };
+
 /**
- * Plain text with line breaks where blocks end; headings and list items keep a light marker.
- * With `live`, the nodes are part of the page, and whatever is not drawn is left out.
+ * Plain text with line breaks where blocks end; headings keep a "#" marker and list items a "-",
+ * indented by how deeply they are nested. With `live`, the nodes are part of the page, and
+ * whatever is not drawn is left out.
  */
-function toText(node: Node, out: string[], live = false): void {
+function toText(node: Node, out: string[], live = false, state: State = { depth: 0, fresh: false }): void {
   for (const child of node.childNodes) {
     if (child.nodeType === Node.TEXT_NODE) {
-      out.push((child.nodeValue ?? '').replace(/\s+/g, ' '));
+      const text = (child.nodeValue ?? '').replace(/\s+/g, ' ');
+      if (text.trim()) state.fresh = false;
+      out.push(text);
     } else if (child instanceof Element) {
       if (NOT_TEXT.has(child.tagName)) continue;
       if (live && (child.getAttribute('aria-hidden') === 'true' || !child.checkVisibility({ checkVisibilityCSS: true }))) continue;
       if (child.tagName === 'BR') {
         out.push('\n');
-        continue;
+      } else if (child.tagName === 'UL' || child.tagName === 'OL') {
+        state.depth++;
+        toText(child, out, live, state);
+        state.depth--;
+        out.push('\n');
+      } else if (child.tagName === 'LI') {
+        out.push(`\n${'  '.repeat(Math.max(0, state.depth - 1))}- `);
+        state.fresh = true;
+        toText(child, out, live, state);
+        out.push('\n');
+      } else {
+        const block = BLOCKS.has(child.tagName);
+        // An item's text often sits in a block of its own: it belongs on the marker's line.
+        if (block && !state.fresh) out.push('\n');
+        const heading = /^H([1-6])$/.exec(child.tagName);
+        if (heading) out.push(`${'#'.repeat(Number(heading[1]))} `);
+        toText(child, out, live, state);
+        if (block) out.push('\n');
       }
-      const block = BLOCKS.has(child.tagName);
-      if (block) out.push('\n');
-      const heading = /^H([1-6])$/.exec(child.tagName);
-      if (heading) out.push(`${'#'.repeat(Number(heading[1]))} `);
-      if (child.tagName === 'LI') out.push('- ');
-      toText(child, out, live);
-      if (block) out.push('\n');
     }
   }
 }
 
 function tidy(text: string): string {
   return text
-    .split('\n').map((line) => line.trim()).join('\n')
-    .replace(/^-\n+(?=\S)/gm, '- ') // a list item whose text sits in a nested block
-    .replace(/^-$/gm, '')
+    .split('\n')
+    .map((line) => (/^\s*- /.test(line) ? line.trimEnd() : line.trim())) // list items keep their indentation
+    .filter((line) => !/^\s*-$/.test(line)) // an item with no text of its own, only a nested list
+    .join('\n')
     .replace(/\n{3,}/g, '\n\n')
-    .replace(/^(- .*)\n\n(?=- )/gm, '$1\n') // keep list items on consecutive lines
+    .replace(/^(\s*- .*)\n\n(?=\s*- )/gm, '$1\n') // keep list items on consecutive lines
     .trim();
 }
 

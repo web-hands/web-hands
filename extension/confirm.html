@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>web-hands</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --text: #1f1f1f; --page: #ffffff; --box: #f1f3f4; --note: #5f6368;
+      --button: #ffffff; --button-text: #1f1f1f; --button-border: #747775; --button-hover: #e8eaed;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --text: #e8eaed; --page: #202124; --box: #2d2e31; --note: #9aa0a6;
+        --button: #3c4043; --button-text: #e8eaed; --button-border: #8e918f; --button-hover: #4a4d51;
+      }
+    }
+    body { font: 14px/1.5 system-ui, sans-serif; margin: 20px; color: var(--text); background: var(--page); }
+    h1 { font-size: 16px; margin: 0 0 12px; }
+    .box { font: 13px/1.5 ui-monospace, monospace; color: var(--text); background: var(--box); border-radius: 6px; padding: 10px 12px; margin: 12px 0; word-break: break-all; }
+    .big { font-size: 17px; font-weight: 600; }
+    .note { color: var(--note); font-size: 12px; }
+    .buttons { display: flex; gap: 8px; margin-top: 18px; flex-wrap: wrap; }
+    button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--button-border); color: var(--button-text); background: var(--button); cursor: pointer; }
+    button:hover { background: var(--button-hover); }
+    button:focus-visible { outline: 2px solid #8ab4f8; }
+  </style>
+</head>
+<body>
+  <h1 id="title"></h1>
+  <div id="body"></div>
+  <div class="buttons" id="buttons"></div>
+  <p class="note" id="note"></p>
+  <script src="confirm.js"></script>
+</body>
+</html>

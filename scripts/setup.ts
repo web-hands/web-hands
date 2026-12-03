@@ -1,8 +1,8 @@
 // `npm run setup`: installs the native host for the current user. Safe to run again.
 // It does not load the extension or register the MCP server; it prints how to do both.
-import { chmodSync, copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { dir, logDir } from '../shared/paths.js';
+import { dir, logDir, rulesPath } from '../shared/paths.js';
 import { HOST_NAME } from '../shared/protocol.js';
 import { builtExtension, builtHost, builtServer, extensionId, hostManifest, installedHost, launcher } from './lib.js';
 
@@ -15,6 +15,9 @@ mkdirSync(logDir, { recursive: true, mode: 0o700 });
 chmodSync(dir, 0o700);
 
 copyFileSync(builtHost, installedHost);
+
+// A first rules file: no site is allowed until you say so. An existing file is never touched.
+if (!existsSync(rulesPath)) writeFileSync(rulesPath, JSON.stringify({ default: 'ask', sites: {} }, null, 2) + '\n', { mode: 0o600 });
 
 // Chrome starts the host without your shell's PATH, so the launcher names this Node by full path.
 writeFileSync(launcher, `#!/bin/sh\nexec "${process.execPath}" "${installedHost}"\n`);
@@ -41,6 +44,7 @@ console.log(`Native host installed.
 
   host        ${installedHost}
   launcher    ${launcher}  (uses ${process.execPath})
+  site rules  ${rulesPath}
   registered  ${hostManifest}
 
 Next steps:

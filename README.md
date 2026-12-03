@@ -29,9 +29,39 @@ npm run doctor   # checks every link between Claude Code and the extension
 
 `npm run setup` writes to two places outside this folder: `~/.web-hands/` (the host, its launcher and the activity log) and Chrome's `NativeMessagingHosts` folder (one file that tells Chrome where the host is). It does not load the extension or change your Claude Code configuration; it prints how to do both.
 
-So far the agent can open, navigate and close its own tabs and read the pages in them (outline, text, search, scroll). It cannot click or type yet, and site rules are not enforced yet: it can open and read any http(s) page.
+So far the agent can open, navigate and close its own tabs and read the pages in them (outline, text, search, scroll), on the sites your rules allow. It cannot click or type yet.
 
-`npm run e2e` checks the reading tools in your real Chrome against the practice pages in `test/pages`, served from localhost. It opens one background tab and closes it.
+`npm run e2e` checks all of this in your real Chrome against the practice pages in `test/pages`, served from localhost. It opens background tabs and closes them. The first run asks you about three local addresses and tells you what to answer.
+
+## Site rules
+
+`~/.web-hands/rules.json` says what the agent may do where:
+
+```json
+{
+  "default": "ask",
+  "sites": {
+    "news.example.com": "read",
+    "*.example.org": "read",
+    "bank.example.com": "block"
+  }
+}
+```
+
+| Level | Meaning |
+|---|---|
+| `block` | Nothing. The site is not opened and its pages and frames are not read. |
+| `ask` | Not decided. Chrome asks you the first time, and your answer is saved here. |
+| `read` | Open and read. |
+| `write`, `auto` | Reserved for clicking and typing, which do not exist yet. |
+
+- `*.example.org` covers every subdomain of example.org, but not example.org itself.
+- `default` applies to sites that are not listed. It can be `block`, `ask` or `read`.
+- The agent can edit this file, and you can ask it to. A change that gives more permission anywhere does nothing until you approve it in a window Chrome opens. The window appears the next time the agent uses a web-hands tool, not at the moment the file is saved. A change that takes permission away applies immediately.
+- A file that is not valid is ignored whole, and the rules that were in force stay. `npm run doctor` says what is wrong with it.
+- Only `http` and `https` pages can ever be used. Local files, `chrome://` pages and the Chrome Web Store are blocked whatever the rules say.
+
+`block` stops the agent from opening and reading a site. It does not stop Chrome from connecting to it: a page on an allowed site can redirect to a blocked one or embed it, and Chrome will load it. web-hands then refuses to read it.
 
 ## License
 

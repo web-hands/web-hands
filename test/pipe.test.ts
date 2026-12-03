@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { ExtRequest, TabInfo } from '../shared/protocol.js';
@@ -34,7 +36,7 @@ test('two sessions open tabs through the host and each sees only its own', { tim
   const host = await startHost(dir, fakeExtension());
   const a = await startServer(dir);
   const b = await startServer(dir);
-  t.after(() => [host, a.child, b.child].forEach((child) => child.kill()));
+  t.after(() => [host.child, a.child, b.child].forEach((child) => child.kill()));
 
   const opened = await a.tool('tab_open', { url: 'https://example.com/' });
   assert.equal(opened.isError, undefined);
@@ -71,8 +73,8 @@ test('two sessions open tabs through the host and each sees only its own', { tim
   });
 
   await t.test('when Chrome goes away the tool says so instead of hanging', async () => {
-    host.stdin!.end(); // Chrome closes stdin to stop the host
-    await once(host, 'exit');
+    host.child.stdin!.end(); // Chrome closes stdin to stop the host
+    await once(host.child, 'exit');
     assert.equal(existsSync(join(dir, 'host.sock')), false, 'the host removes its socket on the way out');
     const result = await a.tool('tabs_list');
     assert.equal(result.isError, true);
@@ -81,7 +83,7 @@ test('two sessions open tabs through the host and each sees only its own', { tim
 
   await t.test('the server reconnects when Chrome comes back', async () => {
     const again = await startHost(dir, fakeExtension());
-    t.after(() => again.kill());
+    t.after(() => again.child.kill());
     assert.match(text(await a.tool('tabs_list')), /No tabs/);
   });
 });
@@ -89,7 +91,7 @@ test('two sessions open tabs through the host and each sees only its own', { tim
 test('a second host refuses to start and leaves the first one working', { timeout: 20_000 }, async (t) => {
   const dir = tempDir();
   const first = await startHost(dir, fakeExtension());
-  t.after(() => first.kill());
+  t.after(() => first.child.kill());
 
   assert.throws(() => execFileSync(process.execPath, [built('host.mjs')], { env: { ...process.env, WEB_HANDS_DIR: dir }, input: '' }));
   assert.match(readFileSync(join(dir, 'host-error.log'), 'utf8'), /already running/);
@@ -97,6 +99,67 @@ test('a second host refuses to start and leaves the first one working', { timeou
   const server = await startServer(dir);
   t.after(() => server.child.kill());
   assert.match(text(await server.tool('tabs_list')), /No tabs/);
+});
+
+test('the host carries rules.json to the extension, and only the extension can have it written', { timeout: 20_000 }, async (t) => {
+  const dir = tempDir();
+  const rulesPath = join(dir, 'rules.json');
+  const host = await startHost(dir, fakeExtension());
+  const server = await startServer(dir);
+  t.after(() => [host.child, server.child].forEach((child) => child.kill()));
+  const logged = () => readFileSync(join(dir, 'log', readdirSync(join(dir, 'log'))[0]!), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+
+  // At start, before any call: there is no file yet.
+  await until(() => host.rules.length === 1, 'the first rules message');
+  assert.equal(host.rules[0]!.text, null);
+
+  // The file is written (by the user, or by the agent). The next call is preceded by the new text.
+  writeFileSync(rulesPath, '{"default":"ask","sites":{"a.example":"read"}}');
+  await server.tool('tabs_list');
+  await server.tool('tabs_list');
+  assert.deepEqual(host.received, ['rules', 'rules', 'tabs_list', 'tabs_list'], 'sent once, and before the call it applies to');
+  assert.equal(host.rules[1]!.text, '{"default":"ask","sites":{"a.example":"read"}}');
+  assert.notEqual(host.rules[1]!.stamp, host.rules[0]!.stamp);
+
+  // The user chose a level in a confirmation window: the extension has the host write it down.
+  host.notify({ save: { site: 'new.example', level: 'read' } });
+  await until(() => host.rules.length === 3, 'the saved rules to come back');
+  assert.deepEqual(JSON.parse(readFileSync(rulesPath, 'utf8')), { default: 'ask', sites: { 'a.example': 'read', 'new.example': 'read' } });
+  assert.equal(statSync(rulesPath).mode & 0o777, 0o600);
+  assert.equal(host.rules[2]!.text, readFileSync(rulesPath, 'utf8'));
+
+  // Only the three levels a window offers can be saved this way, and only for something shaped like a site.
+  host.notify({ save: { site: 'new.example', level: 'auto' } });
+  host.notify({ save: { site: '../../etc/passwd', level: 'read' } });
+  host.notify({ save: { site: 'x.example"; rm -rf', level: 'read' } });
+  host.notify({ event: { event: 'site-question', site: 'new.example', answer: 'read' } });
+  await until(() => logged().some((line) => line.event === 'site-question'), 'the event to be logged');
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(rulesPath, 'utf8')).sites), ['a.example', 'new.example']);
+  assert.deepEqual(logged().at(-1), { ts: logged().at(-1).ts, event: 'site-question', site: 'new.example', answer: 'read' });
+
+  // A program that connects to the socket, as an MCP server does, cannot do any of that.
+  const before = readFileSync(rulesPath, 'utf8');
+  for (const line of [
+    { save: { site: 'evil.example', level: 'write' } },
+    { type: 'save', site: 'evil.example', level: 'write' },
+    { rules: { text: '{"default":"read","sites":{}}', stamp: 'x' } },
+    { type: 'call', id: 1, tool: 'save', args: { site: 'evil.example', level: 'write' } },
+  ]) {
+    const socket = net.connect(join(dir, 'host.sock'));
+    await once(socket, 'connect');
+    socket.write(JSON.stringify({ type: 'hello', session: 'intruder' }) + '\n' + JSON.stringify(line) + '\n');
+    await sleep(60);
+    socket.destroy();
+  }
+  assert.equal(readFileSync(rulesPath, 'utf8'), before);
+  assert.equal(host.rules.length, 3, 'and nothing made the host send different rules to the extension');
+  assert.deepEqual(host.received.filter((tool) => tool !== 'rules' && tool !== 'tabs_list'), ['save'], 'a call named "save" is just a tool name the extension refuses');
+
+  // A broken file is the user's to fix: an answer is not allowed to overwrite it.
+  writeFileSync(rulesPath, '{ "default": "ask", sites: oops');
+  host.notify({ save: { site: 'later.example', level: 'read' } });
+  await until(() => logged().some((line) => line.event === 'rules-not-saved'), 'the failed save to be logged');
+  assert.equal(readFileSync(rulesPath, 'utf8'), '{ "default": "ask", sites: oops');
 });
 
 test('setup installs a host that Chrome can start', { timeout: 20_000, skip: process.platform !== 'darwin' }, async () => {
@@ -113,6 +176,10 @@ test('setup installs a host that Chrome can start', { timeout: 20_000, skip: pro
   assert.match(manifest.allowed_origins[0], /^chrome-extension:\/\/[a-p]{32}\/$/);
   assert.ok(output.includes(manifest.allowed_origins[0].slice(19, 51)), 'setup prints the id to compare with Chrome');
   assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'rules.json'), 'utf8')), { default: 'ask', sites: {} }, 'setup starts a rules file that allows nothing unasked');
+  writeFileSync(join(dir, 'rules.json'), '{"default":"ask","sites":{"mine.example":"read"}}');
+  execFileSync(process.execPath, [built('scripts/setup.js')], { env, encoding: 'utf8' });
+  assert.match(readFileSync(join(dir, 'rules.json'), 'utf8'), /mine\.example/, 'running setup again keeps the rules that are there');
 
   // Start the host exactly as Chrome would: through the launcher, with almost no environment.
   const { spawn } = await import('node:child_process');
