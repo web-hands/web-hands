@@ -1,12 +1,12 @@
 // Native messaging host. Chrome starts it when the extension connects and stops it by closing stdin.
 // It relays calls from MCP servers (unix socket) to the extension (stdin/stdout) and writes the
 // activity log. stdout belongs to Chrome: never print to it.
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import { frame, unframer } from '../shared/native.js';
-import { errorLogPath, logDir, rulesPath, socketPath } from '../shared/paths.js';
-import { isRecord, MAX_MESSAGE_BYTES, type ExtRequest, type FileReply, type Reply, type RulesPush } from '../shared/protocol.js';
+import { configPath, errorLogPath, logDir, rulesPath, socketPath } from '../shared/paths.js';
+import { isRecord, MAX_MESSAGE_BYTES, type ExtRequest, type FileReply, type LogEntry, type LogReply, type Reply, type RulesPush } from '../shared/protocol.js';
 
 type Pending = { socket: net.Socket; id: number; session: string; tool: string; detail: Record<string, unknown>; started: number };
 
@@ -24,10 +24,91 @@ function fail(message: string): never {
 }
 process.on('uncaughtException', (error) => fail(error.stack ?? String(error)));
 
+// ---- config.json ----------------------------------------------------------------------------------
+//
+// Two settings, about the activity log only. The agent can edit this file, so nothing that decides
+// what the agent may do is ever read from it.
+
+type Config = { keepDays: number; logText: boolean; problem?: string };
+const DEFAULTS: Config = { keepDays: 30, logText: false };
+let config: Config = DEFAULTS;
+let configStamp: string | undefined;
+
+function readConfig(): Config {
+  let stamp = 'none';
+  try {
+    const { mtimeMs, size } = statSync(configPath);
+    stamp = `${mtimeMs}:${size}`;
+  } catch {
+    // no file: the defaults
+  }
+  if (stamp === configStamp) return config;
+  configStamp = stamp;
+  if (stamp === 'none') return (config = DEFAULTS);
+  try {
+    const data: unknown = JSON.parse(readFileSync(configPath, 'utf8'));
+    if (!isRecord(data)) throw new Error('must be an object');
+    const { keepDays = DEFAULTS.keepDays, logText = DEFAULTS.logText, ...unknown } = data;
+    if (Object.keys(unknown).length > 0) throw new Error(`unknown setting ${JSON.stringify(Object.keys(unknown)[0])}`);
+    if (typeof keepDays !== 'number' || !Number.isInteger(keepDays) || keepDays < 1 || keepDays > 3650) throw new Error('"keepDays" must be a whole number from 1 to 3650');
+    if (typeof logText !== 'boolean') throw new Error('"logText" must be true or false');
+    config = { keepDays, logText };
+  } catch (error) {
+    // A broken file never widens anything: the defaults are the most careful values.
+    config = { ...DEFAULTS, problem: (error as Error).message };
+  }
+  return config;
+}
+
+// ---- The activity log -----------------------------------------------------------------------------
+
+const dayOf = (date: Date) => date.toLocaleDateString('sv'); // YYYY-MM-DD in local time
+let prunedOn: string | undefined;
+
+/** Deletes log files older than the configured number of days. Runs when the host starts and when the day changes. */
+function prune(today: string): void {
+  if (prunedOn === today) return;
+  prunedOn = today;
+  const oldest = dayOf(new Date(Date.now() - (readConfig().keepDays - 1) * 86_400_000));
+  for (const file of readdirSync(logDir)) {
+    const day = /^(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(file)?.[1];
+    if (day !== undefined && day < oldest) rmSync(join(logDir, file), { force: true });
+  }
+}
+
 function log(entry: Record<string, unknown>): void {
   const now = new Date();
-  const day = now.toLocaleDateString('sv'); // YYYY-MM-DD in local time
+  const day = dayOf(now);
+  prune(day);
   appendFileSync(join(logDir, `${day}.jsonl`), JSON.stringify({ ts: now.toISOString(), ...entry }) + '\n');
+}
+
+/** The newest lines of the log, oldest first, for the extension's activity page. Long values are cut short. */
+function recentLog(id: unknown, limit: unknown): void {
+  if (typeof id !== 'string') return;
+  const wanted = typeof limit === 'number' && limit > 0 ? Math.min(limit, 500) : 200;
+  const entries: LogEntry[] = [];
+  const files = readdirSync(logDir).filter((file) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(file)).sort().reverse();
+  for (const file of files) {
+    const lines = readFileSync(join(logDir, file), 'utf8').split('\n').filter(Boolean).reverse();
+    for (const line of lines) {
+      try {
+        const entry: unknown = JSON.parse(line);
+        if (!isRecord(entry)) continue;
+        entries.push(Object.fromEntries(Object.entries(entry).map(([key, value]) => [key, typeof value === 'string' && value.length > 300 ? `${value.slice(0, 300)}…` : value])));
+      } catch {
+        // a line cut off by a crash: skip it
+      }
+      if (entries.length >= wanted) break;
+    }
+    if (entries.length >= wanted) break;
+  }
+  const { keepDays, logText, problem } = readConfig();
+  entries.reverse();
+  // Chrome drops the connection to a host that sends it more than 1 MB at once: stay well under, losing the oldest lines first.
+  while (entries.length > 1 && Buffer.byteLength(JSON.stringify(entries)) > MAX_MESSAGE_BYTES / 2) entries.splice(0, Math.ceil(entries.length / 4));
+  const message: LogReply = { log: { id, entries, keepDays, logText, ...(problem === undefined ? {} : { configProblem: problem }) } };
+  process.stdout.write(frame(message));
 }
 
 // ---- rules.json ---------------------------------------------------------------------------------
@@ -84,12 +165,16 @@ function saveRule(site: unknown, level: unknown): void {
   pushRules();
 }
 
-/** What the activity log keeps of a call's arguments. Typed text is never kept, only its length. */
+/** What the activity log keeps of a call's arguments. Typed text is kept only if the user turned that on in config.json; otherwise only its length. */
 function detail(args: Record<string, unknown>): Record<string, unknown> {
   const kept: Record<string, unknown> = {};
   for (const name of ['url', 'ref', 'key', 'to', 'path', 'dialog']) if (typeof args[name] === 'string') kept[name] = (args[name] as string).slice(0, 2000);
   if (typeof args.text === 'string') kept.chars = args.text.length;
   if (args.select !== undefined) kept.select = true;
+  if (readConfig().logText) {
+    if (typeof args.text === 'string') kept.text = args.text.slice(0, 2000);
+    if (typeof args.select === 'string') kept.select = args.select.slice(0, 200);
+  }
   return kept;
 }
 
@@ -117,7 +202,7 @@ function reply(socket: net.Socket, message: Reply): void {
   if (!socket.destroyed) socket.write(JSON.stringify(message) + '\n');
 }
 
-function finish(hostId: number, outcome: { ok: true; result: unknown } | { ok: false; error: string }): void {
+function finish(hostId: number, outcome: { ok: true; result: unknown } | { ok: false; error: string }, site?: string): void {
   const call = pending.get(hostId);
   if (!call) return;
   pending.delete(hostId);
@@ -125,6 +210,7 @@ function finish(hostId: number, outcome: { ok: true; result: unknown } | { ok: f
   log({
     session: call.session,
     tool: call.tool,
+    ...(site === undefined ? {} : { site }),
     ...call.detail,
     ok: outcome.ok,
     ...(outcome.ok ? {} : { error: outcome.error }),
@@ -179,10 +265,12 @@ function onExtensionMessage(message: unknown): void {
   if (!isRecord(message)) return;
   if (isRecord(message.save)) return saveRule(message.save.site, message.save.level);
   if (isRecord(message.file)) return describeFile(message.file.id, message.file.path);
+  if (isRecord(message.log)) return recentLog(message.log.id, message.log.limit);
   if (isRecord(message.event)) return log({ ...message.event, event: String(message.event.event ?? 'event') });
   if (typeof message.id !== 'number') return;
-  if (message.ok === true) finish(message.id, { ok: true, result: message.result });
-  else finish(message.id, { ok: false, error: typeof message.error === 'string' ? message.error : 'Extension reported an error' });
+  const site = typeof message.site === 'string' ? message.site.slice(0, 253) : undefined;
+  if (message.ok === true) finish(message.id, { ok: true, result: message.result }, site);
+  else finish(message.id, { ok: false, error: typeof message.error === 'string' ? message.error : 'Extension reported an error' }, site);
 }
 
 function shutdown(): never {
@@ -192,6 +280,7 @@ function shutdown(): never {
 
 process.umask(0o077); // the folder, the socket and the logs are for this user only
 mkdirSync(logDir, { recursive: true });
+prune(dayOf(new Date()));
 
 function listen(): void {
   rmSync(socketPath, { force: true }); // a file left over from a crash

@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>web-hands</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --text: #1f1f1f; --page: #ffffff; --box: #f1f3f4; --note: #5f6368; --line: #dadce0; --bad: #c5221f; --good: #137333;
+      --button: #ffffff; --button-text: #1f1f1f; --button-border: #747775;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --text: #e8eaed; --page: #202124; --box: #2d2e31; --note: #9aa0a6; --line: #3c4043; --bad: #f28b82; --good: #81c995;
+        --button: #3c4043; --button-text: #e8eaed; --button-border: #8e918f;
+      }
+    }
+    body { font: 13px/1.45 system-ui, sans-serif; margin: 0; padding: 12px 14px; width: 560px; color: var(--text); background: var(--page); }
+    h1 { font-size: 15px; margin: 0 0 4px; }
+    h2 { font-size: 12px; margin: 14px 0 4px; color: var(--note); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+    .note { color: var(--note); }
+    .bad { color: var(--bad); }
+    .good { color: var(--good); }
+    .row { display: flex; gap: 8px; align-items: baseline; padding: 2px 0; }
+    .row .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mono { font: 12px/1.45 ui-monospace, monospace; }
+    .log { max-height: 320px; overflow-y: auto; border-top: 1px solid var(--line); }
+    .log .row { border-bottom: 1px solid var(--line); padding: 3px 0; }
+    .log .time { color: var(--note); width: 62px; flex: none; }
+    .log .what { width: 110px; flex: none; }
+    button, label { font: inherit; }
+    button { padding: 3px 10px; border-radius: 5px; border: 1px solid var(--button-border); color: var(--button-text); background: var(--button); cursor: pointer; }
+    .head { display: flex; justify-content: space-between; align-items: baseline; }
+  </style>
+</head>
+<body>
+  <div class="head"><h1>web-hands</h1><span id="status" class="note"></span></div>
+  <div id="problems"></div>
+  <h2 id="allowed-title"></h2>
+  <div id="allowed"></div>
+  <h2 id="rules-title"></h2>
+  <div id="rules"></div>
+  <div class="head"><h2 id="log-title"></h2><label class="note"><input type="checkbox" id="only-refused"> <span id="only-refused-label"></span></label></div>
+  <div id="log" class="log"></div>
+  <p id="foot" class="note"></p>
+  <script src="panel.js"></script>
+</body>
+</html>

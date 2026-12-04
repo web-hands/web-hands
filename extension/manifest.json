@@ -9,7 +9,8 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "web-hands"
+    "default_title": "web-hands",
+    "default_popup": "panel.html"
   },
   "permissions": [
     "nativeMessaging",

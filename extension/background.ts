@@ -1,11 +1,11 @@
 // Extension service worker. This is where calls from the agent are checked and carried out.
 // Permissions are added to manifest.json only when a feature needs them.
 import { mergeFrames, parseRef, type FrameResult } from '../shared/frames.js';
-import { HOST_NAME, isRecord, type ExtReply, type Acted, type FileInfo, type FileReply, type FrameSnapshot, type PageSnapshot, type PageText, type RulesPush, type Scroll, type Status, type TabInfo } from '../shared/protocol.js';
+import { HOST_NAME, isRecord, type ExtReply, type Acted, type FileInfo, type FileReply, type FrameSnapshot, type LogReply, type PageSnapshot, type PageText, type RulesPush, type Scroll, type Status, type TabInfo } from '../shared/protocol.js';
 import { hostOf } from '../shared/rules.js';
 import { checkUrl } from '../shared/url.js';
 import { chooserSince, dialogOn, dialogOpens, onUserStop, send } from './debugger.js';
-import { forgetWriteAllowances, levelOf, onRulesPush, permit, permitUpload, permitWrite, readable, rulesSettled, rulesStatus, setNotifier } from './permits.js';
+import { forgetWriteAllowances, levelOf, onRulesPush, overview, permit, permitUpload, permitWrite, readable, rulesSettled, rulesStatus, setNotifier } from './permits.js';
 
 // "Cancel" on Chrome's debugging bar is the user saying stop: nothing may be written anywhere until they allow it again.
 onUserStop(() => void forgetWriteAllowances('the user cancelled debugging'));
@@ -30,12 +30,16 @@ function connect(): void {
     if (!isRecord(message)) return;
     if (isRecord(message.rules)) return onRulesPush(message.rules as RulesPush['rules']);
     if (isRecord(message.file)) return fileAnswered((message as FileReply).file);
+    if (isRecord(message.log)) return logAnswered((message as LogReply).log);
     if (typeof message.id !== 'number') return;
     const id = message.id;
     void handle(message)
       .then((result): ExtReply => ({ id, ok: true, result }))
       .catch((error: unknown): ExtReply => ({ id, ok: false, error: error instanceof Error ? error.message : String(error) }))
-      .then((reply) => opened.postMessage(reply));
+      .then(async (reply) => {
+        const site = await siteOf(message).catch(() => undefined);
+        opened.postMessage(site === undefined ? reply : { ...reply, site });
+      });
   });
   opened.onDisconnect.addListener(() => {
     // Chrome's message tells the cases apart: host not installed, this extension's id not allowed, or host exited.
@@ -76,6 +80,56 @@ function fileAnswered(answer: FileReply['file']): void {
   if (answer.ok) waiting.resolve(answer.info);
   else waiting.reject(new Error(answer.error));
 }
+
+/**
+ * For the activity log: the site of the tab a call named, once the call is over. Only for a tab
+ * that belongs to the calling session, so naming someone else's tab gets nothing written down
+ * about it. A site name only, never anything from the page.
+ */
+async function siteOf(request: Record<string, unknown>): Promise<string | undefined> {
+  const tabId = isRecord(request.args) ? request.args.tab : undefined;
+  if (typeof tabId !== 'number' || typeof request.session !== 'string') return undefined;
+  if ((await withOwners((owners) => owners[tabId])) !== request.session) return undefined;
+  return hostOf((await chrome.tabs.get(tabId)).url);
+}
+
+// ---- The activity page ----------------------------------------------------------------------------
+//
+// Clicking the extension's icon shows what the agent has been doing, what was refused, and which
+// sites are open to it right now. The page only reads; its one button withdraws permission.
+
+const logs = new Map<string, (log: LogReply['log'] | undefined) => void>();
+
+function recentLog(limit: number): Promise<LogReply['log'] | undefined> {
+  return new Promise((resolve) => {
+    if (!port) return resolve(undefined);
+    const id = crypto.randomUUID();
+    logs.set(id, resolve);
+    port.postMessage({ log: { id, limit } });
+    setTimeout(() => logs.delete(id) && resolve(undefined), 3000);
+  });
+}
+
+function logAnswered(log: LogReply['log']): void {
+  const resolve = logs.get(log.id);
+  logs.delete(log.id);
+  resolve?.(log);
+}
+
+chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
+  // Only this extension's own activity page is answered. Content scripts can send messages too, and they run inside web pages.
+  if (sender.id !== chrome.runtime.id || sender.url?.split(/[?#]/)[0] !== chrome.runtime.getURL('panel.html')) return undefined;
+  const request = isRecord(message) ? message.panel : undefined;
+  if (request === 'load') {
+    void Promise.all([overview(), recentLog(300)]).then(([state, log]) => respond({ connected: port !== undefined, ...state, log }));
+    return true; // the answer comes later
+  }
+  if (request === 'stop') {
+    void forgetWriteAllowances('the user pressed "withdraw" on the activity page').then(() => respond(true));
+    return true;
+  }
+  return undefined;
+});
 
 // ---- Which session opened which tab ------------------------------------------------------------
 

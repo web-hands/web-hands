@@ -1,6 +1,6 @@
 // `npm run doctor`: checks each link from this repository to the extension and says which one is broken.
 import { existsSync, readFileSync } from 'node:fs';
-import { errorLogPath } from '../shared/paths.js';
+import { configPath, errorLogPath } from '../shared/paths.js';
 import type { Status } from '../shared/protocol.js';
 import { call } from '../server/bridge.js';
 import { builtExtension, builtHost, builtServer, extensionId, hostManifest, installedHost, launcher } from './lib.js';
@@ -42,6 +42,18 @@ if (check(registered !== undefined, 'Host is registered with Chrome', 'Run `npm 
     `Registration allows extension ${id}`,
     'Run `npm run setup` again.',
   );
+}
+
+const settings = read(configPath);
+if (settings !== undefined) {
+  let problem = '';
+  try {
+    const data = JSON.parse(settings) as Record<string, unknown>;
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) problem = 'it must be an object';
+  } catch (error) {
+    problem = (error as Error).message;
+  }
+  check(problem === '', 'config.json can be read', `${problem}. Until it is fixed the defaults apply (keep 30 days, do not record typed text).`);
 }
 
 try {

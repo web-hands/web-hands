@@ -33,6 +33,11 @@ export function loadExtension(local: Record<string, unknown> = {}) {
     onDisconnect: event(),
     postMessage: (message: any) => {
       sent.push(structuredClone(message));
+      if (message.log) {
+        // The host reads back the activity log.
+        const log = { id: message.log.id, entries: [{ ts: '2026-12-04T01:02:03.000Z', session: 's', tool: 'tab_open', url: 'https://shop.example/', ok: true, ms: 5 }], keepDays: 30, logText: false };
+        return void setTimeout(() => port.onMessage.fire({ log }), 1);
+      }
       if (!message.file) return;
       // The host answers a question about a file.
       const info = disk.get(message.file.path);

@@ -19,8 +19,11 @@ export type Reply = { type: 'result'; id: number } & ({ ok: true; result: unknow
 /** Host → extension, over native messaging. */
 export type ExtRequest = { id: number; session: string; tool: string; args: Args };
 
-/** Extension → host: the answer to a request. */
-export type ExtReply = { id: number } & ({ ok: true; result: unknown } | { ok: false; error: string });
+/**
+ * Extension → host: the answer to a request. `site` is where the tool acted (the site the tab was
+ * on), for the activity log only: the host writes it down and does not pass it on to the server.
+ */
+export type ExtReply = { id: number; site?: string } & ({ ok: true; result: unknown } | { ok: false; error: string });
 
 /**
  * Host → extension, unasked: the current text of rules.json (null when there is no file) and a
@@ -36,7 +39,14 @@ export type ExtNotice =
   /** Something for the activity log that is not a tool call: an answer to a question, a rules change. */
   | { event: Record<string, unknown> }
   /** Look at a file the agent wants to upload. The host answers with a FileReply carrying the same id. */
-  | { file: { id: string; path: string } };
+  | { file: { id: string; path: string } }
+  /** Read back the newest lines of the activity log, for the extension's own activity page. Answered with a LogReply. */
+  | { log: { id: string; limit: number } };
+
+/** One line of the activity log. Long values are cut short. */
+export type LogEntry = Record<string, unknown>;
+/** Host → extension: the newest log lines, oldest first, and the settings in use. */
+export type LogReply = { log: { id: string; entries: LogEntry[]; keepDays: number; logText: boolean; configProblem?: string } };
 
 /** What the file really is: its path with every symbolic link followed, and its size. */
 export type FileInfo = { path: string; size: number };

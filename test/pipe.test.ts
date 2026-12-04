@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
@@ -185,6 +185,65 @@ test('the host says what a file to upload really is, without opening it', { time
   assert.equal((await ask(42)).ok, false);
 });
 
+test('the activity log keeps what was typed only if asked to, forgets old days, and can be read back', { timeout: 20_000 }, async (t) => {
+  const dir = tempDir();
+  const logDir = join(dir, 'log');
+  const day = (ago: number) => new Date(Date.now() - ago * 86_400_000).toLocaleDateString('sv');
+  mkdirSync(logDir, { recursive: true });
+  for (const ago of [400, 31, 30, 29, 1]) writeFileSync(join(logDir, `${day(ago)}.jsonl`), JSON.stringify({ ts: new Date(Date.now() - ago * 86_400_000).toISOString(), tool: 'old', ago }) + '\n');
+  writeFileSync(join(logDir, 'notes.txt'), 'not a log file');
+
+  // The extension says which site each call acted on; the host writes that down and keeps it from the server.
+  const host = await startHost(dir, fakeExtension(), (request) => (request.tool === 'page_type' ? 'shop.example' : undefined));
+  const server = await startServer(dir);
+  t.after(() => [host.child, server.child].forEach((child) => child.kill()));
+  const today = () => readFileSync(join(logDir, `${day(0)}.jsonl`), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const recent = async (limit: number) => {
+    const id = `l${host.logs.length}`;
+    host.notify({ log: { id, limit } });
+    await until(() => host.logs.some((log) => log.id === id), 'the log to be read back');
+    return host.logs.find((log) => log.id === id)!;
+  };
+
+  // 30 days are kept by default: today and the 29 before it.
+  assert.deepEqual(readdirSync(logDir).sort(), [`${day(29)}.jsonl`, `${day(1)}.jsonl`, 'notes.txt'].sort(), 'older days are deleted when the host starts; other files are left alone');
+
+  // By default only the length of typed text is written down.
+  const typed = await server.tool('page_type', { tab: 1, ref: 'e1', text: 'my secret words', key: 'Enter' });
+  assert.deepEqual({ ...today().at(-1), ts: 0, ms: 0, session: '' }, { ts: 0, session: '', tool: 'page_type', site: 'shop.example', ref: 'e1', key: 'Enter', chars: 15, ok: false, error: 'Unknown tool: page_type', ms: 0 });
+  assert.doesNotMatch(JSON.stringify(typed), /shop\.example/, 'the site is for the log, not for the caller');
+  assert.doesNotMatch(readFileSync(join(logDir, `${day(0)}.jsonl`), 'utf8'), /secret/);
+
+  // The user turns it on in config.json: from then on the text is kept too.
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ keepDays: 2, logText: true }));
+  await server.tool('page_type', { tab: 1, ref: 'e1', text: 'now it is kept' });
+  assert.equal(today().at(-1).text, 'now it is kept');
+
+  // Read back for the activity page: the newest lines, oldest first, long values cut short.
+  await server.tool('tab_open', { url: `https://example.com/${'x'.repeat(500)}` });
+  const log = await recent(2);
+  assert.deepEqual(log.entries.map((entry) => entry.tool), ['page_type', 'tab_open']);
+  assert.equal((log.entries[1]!.url as string).length, 301);
+  assert.deepEqual([log.keepDays, log.logText, log.configProblem], [2, true, undefined]);
+  assert.equal((await recent(500)).entries[0]!.tool, 'old', 'reading back reaches into earlier days');
+
+  // A log too big to send in one piece loses its oldest lines rather than breaking the connection to Chrome.
+  writeFileSync(join(logDir, `${day(1)}.jsonl`), Array.from({ length: 3000 }, (_, i) => JSON.stringify({ ts: new Date().toISOString(), tool: 'bulk', n: i, url: 'u'.repeat(290) })).join('\n') + '\n');
+  const big = await recent(500);
+  assert.ok(Buffer.byteLength(JSON.stringify(big)) < 600_000, `${Buffer.byteLength(JSON.stringify(big))} bytes`);
+  assert.equal(big.entries.at(-1)!.tool, 'tab_open', 'the newest lines are the ones kept');
+
+  // A settings file that is not valid means the defaults, and the page is told why.
+  for (const text of ['{ nope', '{"keepDays":0}', '{"keepDays":"30"}', '{"logText":"yes"}', '{"keepDays":30,"rules":{"default":"read"}}', '[]']) {
+    writeFileSync(join(dir, 'config.json'), text);
+    const broken = await recent(1);
+    assert.deepEqual([broken.keepDays, broken.logText], [30, false], text);
+    assert.ok(broken.configProblem, text);
+  }
+  await server.tool('page_type', { tab: 1, ref: 'e1', text: 'not kept again' });
+  assert.equal(today().at(-1).text, undefined);
+});
+
 test('setup installs a host that Chrome can start', { timeout: 20_000, skip: process.platform !== 'darwin' }, async () => {
   const dir = tempDir();
   const chromeDir = tempDir();
@@ -200,6 +259,7 @@ test('setup installs a host that Chrome can start', { timeout: 20_000, skip: pro
   assert.ok(output.includes(manifest.allowed_origins[0].slice(19, 51)), 'setup prints the id to compare with Chrome');
   assert.equal(statSync(dir).mode & 0o777, 0o700);
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'rules.json'), 'utf8')), { default: 'ask', sites: {} }, 'setup starts a rules file that allows nothing unasked');
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')), { keepDays: 30, logText: false });
   writeFileSync(join(dir, 'rules.json'), '{"default":"ask","sites":{"mine.example":"read"}}');
   execFileSync(process.execPath, [built('scripts/setup.js')], { env, encoding: 'utf8' });
   assert.match(readFileSync(join(dir, 'rules.json'), 'utf8'), /mine\.example/, 'running setup again keeps the rules that are there');

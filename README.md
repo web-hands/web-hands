@@ -33,6 +33,22 @@ The agent can open, navigate and close its own tabs, read the pages in them (out
 
 `npm run e2e` checks all of this in your real Chrome against the practice pages in `test/pages`, served from localhost. It opens background tabs and closes them. It needs you at the keyboard: Chrome asks about a few local addresses, about writing, and about uploading a small sample file, and the script tells you what to answer each time.
 
+## Seeing what it did
+
+Click the web-hands icon in Chrome's toolbar. The page that opens shows:
+
+- the sites the agent may write to right now and for how much longer, with a button that withdraws all of it;
+- the rules in force (which can differ from `rules.json` while a change waits for your approval);
+- recent activity, newest first: every tool call, every refusal, every question you were asked and what you answered. Tick "refused only" to see just what was stopped.
+
+The same record is kept as text in `~/.web-hands/log/`, one file per day. Nothing is sent anywhere. `~/.web-hands/config.json` has two settings:
+
+```json
+{ "keepDays": 30, "logText": false }
+```
+
+`keepDays` is how many days of log files to keep. With `logText` off, the log records how many characters were typed, not what; turn it on to record the text as well, which includes anything typed into password fields. Page content and screenshots are never logged.
+
 ## Site rules
 
 `~/.web-hands/rules.json` says what the agent may do where:

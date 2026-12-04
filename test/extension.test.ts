@@ -410,3 +410,55 @@ test('a page whose frames change under the reader is read on the second try', as
   assert.equal(injections.length, 3);
 });
 
+
+test('each call is logged with the site it acted on, if the tab is the caller\'s', async () => {
+  const { tabs, sent, withRules, result, refusal } = loadExtension();
+  withRules({ 'shop.example': 'read', 'mail.example': 'read' });
+  tabs.set(7, { id: 7, url: 'https://mail.example/inbox', title: 'Inbox', active: true, status: 'complete' }); // the user's own tab
+  const site = () => sent.filter((message) => typeof message.id === 'number').at(-1).site;
+
+  await result('session-a', 'tab_open', { url: 'https://shop.example/' });
+  assert.equal(site(), undefined, 'tab_open has its URL in the log already');
+  await result('session-a', 'page_snapshot', { tab: 100 });
+  assert.equal(site(), 'shop.example');
+  await refusal('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  assert.equal(site(), 'shop.example', 'a refused call is logged with its site too');
+  await refusal('session-a', 'page_snapshot', { tab: 7 });
+  assert.equal(site(), undefined, 'nothing is written down about a tab that is not the caller\'s');
+  await refusal('session-b', 'page_snapshot', { tab: 100 });
+  assert.equal(site(), undefined);
+});
+
+test('the activity page is told what is going on, and only the activity page', async () => {
+  const { onMessage, session, withRules } = loadExtension();
+  withRules({ 'shop.example': 'write', 'bank.example': 'block' });
+  session.writeUntil = { 'shop.example': Date.now() + 300_000, 'old.example': Date.now() - 1 };
+  const page = { id: EXTENSION_ID, url: `chrome-extension://${EXTENSION_ID}/panel.html` };
+  const ask = (message: unknown, sender: object) => new Promise<unknown>((resolve) => {
+    onMessage.fire(message, sender, resolve);
+    setTimeout(() => resolve('no answer'), 100);
+  });
+
+  const state = structuredClone(await ask({ panel: 'load' }, page)) as any;
+  assert.equal(state.connected, true);
+  assert.equal(state.rulesStatus, 'ok');
+  assert.deepEqual(state.rules, { default: 'ask', sites: { 'shop.example': 'write', 'bank.example': 'block' } });
+  assert.deepEqual(Object.keys(state.writeUntil), ['shop.example'], 'only allowances that have not run out');
+  assert.equal(state.log.entries[0].tool, 'tab_open');
+
+  // A content script inside a web page, another extension, and a look-alike address get nothing.
+  for (const sender of [
+    { id: EXTENSION_ID, url: 'https://shop.example/' },
+    { id: 'ffffffffffffffffffffffffffffffff', url: page.url },
+    { id: EXTENSION_ID, url: `${page.url}.evil.example/` },
+    { id: EXTENSION_ID },
+  ]) {
+    assert.equal(await ask({ panel: 'load' }, sender), 'no answer');
+    assert.equal(await ask({ panel: 'stop' }, sender), 'no answer');
+  }
+  assert.deepEqual(Object.keys(session.writeUntil as object), ['shop.example', 'old.example'], 'and could not withdraw anything either');
+
+  // The page's one button: everything allowed "for 15 minutes" is withdrawn.
+  assert.equal(await ask({ panel: 'stop' }, page), true);
+  assert.deepEqual(session.writeUntil, {});
+});

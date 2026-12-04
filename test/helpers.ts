@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { frame, unframer } from '../shared/native.js';
-import type { ExtNotice, ExtReply, ExtRequest, FileReply, RulesPush } from '../shared/protocol.js';
+import type { ExtNotice, ExtReply, ExtRequest, FileReply, LogReply, RulesPush } from '../shared/protocol.js';
 
 /** Repository root. Tests run from dist/test/. */
 export const root = new URL('../../', import.meta.url);
@@ -57,12 +57,13 @@ export async function startServer(dir: string) {
 }
 
 /** Starts the native host with `extension` playing the part of the Chrome extension. */
-export async function startHost(dir: string, extension: (request: ExtRequest) => unknown) {
+export async function startHost(dir: string, extension: (request: ExtRequest) => unknown, siteOf: (request: ExtRequest) => string | undefined = () => undefined) {
   const child = run('host.mjs', dir);
   /** Everything the host sent, in order: rules files as "rules", calls by their tool name. */
   const received: string[] = [];
   const rules: RulesPush['rules'][] = [];
   const files: FileReply['file'][] = [];
+  const logs: LogReply['log'][] = [];
   child.stdout!.on(
     'data',
     unframer((message) => {
@@ -72,6 +73,7 @@ export async function startHost(dir: string, extension: (request: ExtRequest) =>
         return;
       }
       if ('file' in (message as object)) return void files.push((message as FileReply).file);
+      if ('log' in (message as object)) return void logs.push((message as LogReply).log);
       const request = message as ExtRequest;
       received.push(request.tool);
       let reply: ExtReply;
@@ -80,9 +82,10 @@ export async function startHost(dir: string, extension: (request: ExtRequest) =>
       } catch (error) {
         reply = { id: request.id, ok: false, error: (error as Error).message };
       }
-      child.stdin!.write(frame(reply));
+      const site = siteOf(request);
+      child.stdin!.write(frame(site === undefined ? reply : { ...reply, site }));
     }),
   );
   await until(() => existsSync(join(dir, 'host.sock')), 'the host socket');
-  return { child, received, rules, files, notify: (notice: ExtNotice) => void child.stdin!.write(frame(notice)) };
+  return { child, received, rules, files, logs, notify: (notice: ExtNotice) => void child.stdin!.write(frame(notice)) };
 }

@@ -214,6 +214,13 @@ export async function permitUpload(urls: unknown[], action: string, describe: ()
   );
 }
 
+/** For the activity page: the rules in force, the sites allowed for a while (with when that ends), and the state of rules.json. */
+export async function overview(): Promise<{ rules: Rules; rulesStatus: string; writeUntil: Record<string, number> }> {
+  const now = Date.now();
+  const current = Object.fromEntries(Object.entries(await writeUntil()).filter(([, until]) => until > now));
+  return { rules: await rulesInForce(), rulesStatus: rulesStatus(), writeUntil: current };
+}
+
 // ---- Confirmation windows ------------------------------------------------------------------------
 
 export type Prompt =
