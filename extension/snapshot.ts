@@ -35,10 +35,18 @@ const INTERACTIVE = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 
-// An element with none of these inside is a run of plain text and becomes one line.
-const STRUCTURE = `${INTERACTIVE},h1,h2,h3,h4,h5,h6,img,iframe,frame,p,div,li,ul,ol,table,tr,td,th,section,article,main,nav,header,footer,aside,form,blockquote,pre,dl,dt,dd,figure,details`;
+// An element with none of these inside is a run of plain text and becomes one line. (A slot counts:
+// it stands for whatever the page put into a custom element, which may be anything.)
+const STRUCTURE = `${INTERACTIVE},slot,h1,h2,h3,h4,h5,h6,img,iframe,frame,p,div,li,ul,ol,table,tr,td,th,section,article,main,nav,header,footer,aside,form,blockquote,pre,dl,dt,dd,figure,details`;
 
 const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'SVG', 'svg', 'CANVAS', 'VIDEO', 'AUDIO', 'OBJECT', 'EMBED']);
+
+/**
+ * Whether the element and what is inside it are drawn. An element with `display: contents` has no
+ * box of its own, and the browser's own check calls it invisible, but its children are drawn as
+ * if it were not there: custom elements are often styled this way.
+ */
+const drawn = (el: Element) => el.checkVisibility({ checkVisibilityCSS: true }) || getComputedStyle(el).display === 'contents';
 
 const squash = (text: string | null | undefined, max: number): string => {
   const clean = (text ?? '').replace(/\s+/g, ' ').trim();
@@ -46,17 +54,35 @@ const squash = (text: string | null | undefined, max: number): string => {
 };
 const quote = (text: string) => JSON.stringify(text);
 
-/** An element's text without what a person never sees: script and style source, and <noscript> fallbacks. */
+const NO_TEXT = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+
+/**
+ * An element's text as a person sees it: without script and style source and <noscript>
+ * fallbacks, and with what custom elements inside it draw in their shadow roots (a button's
+ * label is often drawn that way).
+ */
 function plain(el: Element): string {
-  if (!el.querySelector('script,style,noscript,template')) return el.textContent ?? '';
-  const copy = el.cloneNode(true) as Element;
-  for (const hidden of copy.querySelectorAll('script,style,noscript,template')) hidden.remove();
-  return copy.textContent ?? '';
+  if (!el.querySelector('script,style,noscript,template') && ![...el.querySelectorAll('*')].some((inner) => inner.shadowRoot)) return el.textContent ?? '';
+  let text = '';
+  const collect = (node: Node): void => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) text += child.nodeValue ?? '';
+      else if (child instanceof Element && !NO_TEXT.has(child.tagName)) {
+        if (child.shadowRoot) collect(child.shadowRoot);
+        collect(child);
+        text += ' ';
+      }
+    }
+  };
+  if (el.shadowRoot) collect(el.shadowRoot);
+  collect(el);
+  return text;
 }
 
 function role(el: Element): string {
   const explicit = el.getAttribute('role');
   if (explicit) return explicit;
+  if (el instanceof HTMLLabelElement && el.control) return role(el.control);
   if (el instanceof HTMLAnchorElement) return 'link';
   if (el instanceof HTMLButtonElement || el.tagName === 'SUMMARY') return 'button';
   if (el instanceof HTMLSelectElement) return 'combobox';
@@ -84,13 +110,9 @@ function name(el: Element): string {
     if (text.trim()) return squash(text, 120);
   }
   if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+    // A label often wraps its control. Its text is the name; the control's own text (a select's options) is not.
     const label = el.labels?.[0];
-    if (label) {
-      // A label often wraps its control. Its text is the name; the control's own text (a select's options) is not.
-      const copy = label.cloneNode(true) as Element;
-      for (const control of copy.querySelectorAll('input,select,textarea,button')) control.remove();
-      if (copy.textContent?.trim()) return squash(copy.textContent, 120);
-    }
+    if (label && labelText(label)) return labelText(label);
     if (el instanceof HTMLInputElement && ['button', 'submit', 'reset'].includes(el.type)) return squash(el.value, 120);
     return squash(el.getAttribute('placeholder') || el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('name'), 120);
   }
@@ -131,6 +153,22 @@ function destination(el: Element): string {
   }
 }
 
+/** A label's own words, without the text of a control it wraps. */
+function labelText(label: Element): string {
+  const copy = label.cloneNode(true) as Element;
+  for (const control of copy.querySelectorAll('input,select,textarea,button')) control.remove();
+  return squash(copy.textContent, 120);
+}
+
+/**
+ * Something that can take the keyboard focus only because it holds other controls (a toolbar, a
+ * row of buttons, a card): it is walked into, not listed as one thing.
+ */
+function isGroup(el: Element): boolean {
+  if (role(el) !== 'element') return false; // a real control, or one that says what it is
+  return el.querySelector(INTERACTIVE) !== null || [...el.querySelectorAll('*')].some((inner) => inner.shadowRoot);
+}
+
 function install(): Api {
   const state_: State = { token: crypto.randomUUID(), nextRef: 1, refs: new WeakMap(), elements: new Map(), children: new WeakMap() };
 
@@ -157,13 +195,32 @@ function install(): Api {
 
   function build(all: boolean): FrameLine[] {
     const lines: FrameLine[] = [];
+
+    // Many sites draw part of the page inside "shadow roots" attached to their own custom elements
+    // (a vote count, a whole post). An element's ordinary text does not include what is drawn
+    // there, so an element that has such a custom element anywhere inside it must be walked, not
+    // summed up as one line of text. Found once per tree, not once per element.
+    const holders = new Map<Node, Set<Element>>();
+    const holdsShadow = (el: Element): boolean => {
+      const tree = el.getRootNode();
+      let found = holders.get(tree);
+      if (!found) {
+        found = new Set();
+        for (const host of (tree as ParentNode).querySelectorAll('*')) {
+          if (!host.shadowRoot) continue;
+          for (let up: Element | null = host; up && !found.has(up); up = up.parentElement) found.add(up);
+        }
+        holders.set(tree, found);
+      }
+      return found.has(el);
+    };
     const inView = (rect: DOMRect) =>
       (rect.width > 0 || rect.height > 0) && (all || (rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth));
     const shown = (el: Element) => inView(el.getBoundingClientRect());
 
     function visit(el: Element, depth: number): void {
       if (SKIP.has(el.tagName) || el.getAttribute('aria-hidden') === 'true') return;
-      if (!el.checkVisibility({ checkVisibilityCSS: true })) return;
+      if (!drawn(el)) return;
 
       if (el.matches('iframe,frame')) {
         if (!shown(el)) return;
@@ -171,28 +228,40 @@ function install(): Api {
         const token = state_.children.get(el);
         lines.push({ depth, text: label ? `iframe ${quote(label)}` : 'iframe', ...(token === undefined ? {} : { frame: token }) });
       } else if (el instanceof HTMLLabelElement && el.control) {
-        // The label's text is already the name of its control, so only what is inside it is listed.
-        for (const inner of el.querySelectorAll(INTERACTIVE)) visit(inner, depth);
-      } else if (el.matches(INTERACTIVE)) {
+        const control = el.control;
+        if (drawn(control) && shown(control)) {
+          // The label's text is already the name of its control, so only what is inside it is listed.
+          for (const inner of el.querySelectorAll(INTERACTIVE)) visit(inner, depth);
+        } else if (shown(el)) {
+          // A styled checkbox: the real one is hidden and the label is what people see and click.
+          // The label stands in for it, and a click on the label is what toggles it.
+          lines.push({ depth, text: `${role(control)} ${quote(labelText(el))}${state(control)}`, ref: refFor(el) });
+        }
+      } else if (el.matches(INTERACTIVE) && !isGroup(el)) {
         if (shown(el)) lines.push({ depth, text: `${role(el)} ${quote(name(el))}${state(el)}${destination(el)}`, ref: refFor(el) });
       } else if (/^H[1-6]$/.test(el.tagName)) {
         if (shown(el)) lines.push({ depth, text: `heading ${quote(squash(plain(el), 200))} (${el.tagName.toLowerCase()})` });
         for (const inner of el.querySelectorAll(INTERACTIVE)) visit(inner, depth + 1);
+        if (holdsShadow(el)) for (const inner of el.querySelectorAll('*')) if (inner.shadowRoot) walk(inner.shadowRoot.childNodes, depth + 1);
+      } else if (el instanceof HTMLSlotElement) {
+        // A slot is where a custom element shows the children the page gave it, in that place.
+        // (Checked before the "plain run of text" case below: a slot has no children of its own to judge by.)
+        const given = el.assignedNodes({ flatten: true });
+        walk(given.length > 0 ? given : el.childNodes, depth);
       } else if (el.tagName === 'IMG') {
         const alt = squash(el.getAttribute('alt'), 120);
         if (alt && shown(el)) lines.push({ depth, text: `img ${quote(alt)}` });
-      } else if (!el.shadowRoot && !el.querySelector(STRUCTURE)) {
+      } else if (!holdsShadow(el) && !el.querySelector(STRUCTURE)) {
         const text = squash(plain(el), 300);
         if (text && shown(el)) lines.push({ depth, text: `text ${quote(text)}` });
       } else {
-        // ponytail: shadow content first, then the element's own children; slot order is not followed.
-        if (el.shadowRoot) walk(el.shadowRoot, depth);
-        walk(el, depth);
+        // What a custom element draws is its shadow tree; its own children appear only where that tree has slots for them.
+        walk((el.shadowRoot ?? el).childNodes, depth);
       }
     }
 
-    function walk(parent: Element | ShadowRoot, depth: number): void {
-      for (const child of parent.childNodes) {
+    function walk(nodes: Iterable<Node>, depth: number): void {
+      for (const child of nodes) {
         if (child instanceof Element) {
           visit(child, depth);
         } else if (child.nodeType === Node.TEXT_NODE) {
@@ -259,7 +328,8 @@ function install(): Api {
       if (!rect) return { error: 'That element has no visible area to click.' };
       const at = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
       const hit = document.elementFromPoint(at.x, at.y);
-      if (!hit || !(el.contains(hit) || (hit instanceof HTMLLabelElement && hit.control === el))) {
+      // A click on a control's label reaches the control, so a label in front of it is not in the way.
+      if (!hit || !(el.contains(hit) || hit.closest('label')?.control === el)) {
         return { error: `Something else is in front of that element${hit ? ` (${role(hit)} ${quote(name(hit))})` : ''}. Take a new snapshot.` };
       }
       return at;

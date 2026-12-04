@@ -16,14 +16,21 @@ type State = { depth: number; fresh: boolean };
  * whatever is not drawn is left out.
  */
 function toText(node: Node, out: string[], live = false, state: State = { depth: 0, fresh: false }): void {
-  for (const child of node.childNodes) {
+  // On the live page, follow what is drawn: a custom element shows its shadow tree, and a slot in
+  // that tree shows the children the page gave the element. (A copy of the document, as Readability
+  // gets, has neither.)
+  let children: Iterable<Node> = node.childNodes;
+  if (live && node instanceof HTMLSlotElement && node.assignedNodes({ flatten: true }).length > 0) children = node.assignedNodes({ flatten: true });
+  else if (live && node instanceof Element && node.shadowRoot) children = node.shadowRoot.childNodes;
+  for (const child of children) {
     if (child.nodeType === Node.TEXT_NODE) {
       const text = (child.nodeValue ?? '').replace(/\s+/g, ' ');
       if (text.trim()) state.fresh = false;
       out.push(text);
     } else if (child instanceof Element) {
       if (NOT_TEXT.has(child.tagName)) continue;
-      if (live && (child.getAttribute('aria-hidden') === 'true' || !child.checkVisibility({ checkVisibilityCSS: true }))) continue;
+      // `display: contents` has no box of its own, so the browser's check calls it invisible, but its children are drawn.
+      if (live && (child.getAttribute('aria-hidden') === 'true' || !(child.checkVisibility({ checkVisibilityCSS: true }) || getComputedStyle(child).display === 'contents'))) continue;
       if (child.tagName === 'BR') {
         out.push('\n');
       } else if (child.tagName === 'UL' || child.tagName === 'OL') {

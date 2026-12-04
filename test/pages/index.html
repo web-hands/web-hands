@@ -26,6 +26,23 @@
     <div role="button" tabindex="0">역할만 버튼</div>
   </form>
 
+  <!-- Custom elements that draw inside shadow roots, the way many large sites do. -->
+  <div id="post"><span><vote-count number="3200"></vote-count></span> <b>일반 글자</b> <post-card><span>카드 안에 끼운 글</span></post-card> <button type="button"><vote-count number="77"></vote-count></button></div>
+  <script>
+    customElements.define('vote-count', class extends HTMLElement {
+      connectedCallback() { this.attachShadow({ mode: 'open' }).innerHTML = `<span>추천 ${this.getAttribute('number')}</span>`; }
+    });
+    customElements.define('post-card', class extends HTMLElement {
+      connectedCallback() { this.attachShadow({ mode: 'open' }).innerHTML = '<p>그림자 안의 문단</p><button type="button">그림자 안의 버튼</button><div><span><slot></slot></span></div><style>p{margin:0}</style>'; }
+    });
+  </script>
+
+  <!-- Three more shapes real sites use. A wrapper with no box of its own; a focusable row of buttons; a styled checkbox whose real input is hidden. -->
+  <div style="display:contents"><button type="button">상자 없는 칸 안의 버튼</button></div>
+  <div tabindex="0"><button type="button">좋아요</button> <span>2.7천</span> <button type="button">싫어요</button></div>
+  <input type="checkbox" id="soldout" style="display:none" checked><label for="soldout" style="cursor:pointer">☑ 품절제외</label>
+  <label style="cursor:pointer"><input type="checkbox" style="position:absolute;opacity:0;width:0;height:0"> ☐ 무료배송</label>
+
   <div style="display:none">HIDDEN-BY-DISPLAY</div>
   <div style="visibility:hidden">HIDDEN-BY-VISIBILITY</div>
   <div aria-hidden="true">HIDDEN-BY-ARIA</div>

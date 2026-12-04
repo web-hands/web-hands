@@ -122,6 +122,18 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   has(visible, /button "보내기" \[e\d+\]/, 'button');
   has(visible, /button "못 누르는 버튼" disabled \[e\d+\]/, 'disabled button is marked');
   has(visible, /button "역할만 버튼" \[e\d+\]/, 'element with role=button');
+  has(visible, 'text "추천 3200"', 'text drawn inside a shadow root (a vote count) is read');
+  has(visible, 'text "그림자 안의 문단"', 'a paragraph inside a shadow root');
+  has(visible, /button "그림자 안의 버튼" \[e\d+\]/, 'a button inside a shadow root gets a ref');
+  has(visible, 'text "카드 안에 끼운 글"', 'and so is what the page put inside the custom element');
+  has(visible, /text "그림자 안의 문단"\n- button "그림자 안의 버튼" \[e\d+\]\n- text "카드 안에 끼운 글"/, 'in the order it is drawn: the slot comes after the button');
+  has(visible, /button "추천 77" \[e\d+\]/, 'a button whose label is drawn in a shadow root is named by it');
+  has(visible, /button "상자 없는 칸 안의 버튼" \[e\d+\]/, 'what is inside a wrapper with display: contents is read');
+  has(visible, /button "좋아요" \[e\d+\]\n- text "2\.7천"\n- button "싫어요" \[e\d+\]/, 'a focusable row of buttons is walked into, not listed as one thing');
+  has(visible, /checkbox "☑ 품절제외" checked \[e\d+\]/, 'a styled checkbox whose real input is hidden is listed through its label, with its state');
+  has(visible, /checkbox "☐ 무료배송" \[e\d+\]/, 'and one whose input is merely invisible');
+  has(visible, 'text "일반 글자"', 'ordinary text next to them is still read');
+  has(text(await mcp.tool('page_text', { tab, all: true })), '추천 3200', 'page_text with all=true reads shadow roots too');
   for (const hidden of ['HIDDEN-BY-DISPLAY', 'HIDDEN-BY-VISIBILITY', 'HIDDEN-BY-ARIA', 'SCRIPT-TEXT']) lacks(visible, hidden, `${hidden} is not read`);
   lacks(visible, 'text "이름"', 'a label is not repeated next to its field');
   lacks(visible, 'OFFSCREEN-TEXT', 'text below the window is not in the visible part');
