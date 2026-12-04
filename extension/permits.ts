@@ -2,7 +2,7 @@
 // service worker. The rules in force live here, in the extension's own storage: the agent can edit
 // rules.json, but a change that gives more permission does nothing until the user approves it in
 // a window this file opens.
-import type { ExtNotice, RulesPush } from '../shared/protocol.js';
+import type { ExtNotice, FileInfo, RulesPush } from '../shared/protocol.js';
 import { atLeast, hostOf, levelFor, meet, NO_RULES, parseRules, raises, sameRules, type Level, type Raise, type Rules } from '../shared/rules.js';
 
 /** How long a question waits for the user before it counts as "no". */
@@ -167,15 +167,7 @@ export async function forgetWriteAllowances(why: string): Promise<void> {
  * while; nothing carries over to another site, and the level is looked up again on every call.
  */
 export async function permitWrite(urls: unknown[], action: string): Promise<void> {
-  const hosts = new Set<string>();
-  for (const url of urls) {
-    const { host, level } = await levelOf(url);
-    if (!received || host === undefined) throw new Error('Blocked: not a page the rules allow.');
-    if (level === 'auto') continue;
-    if (level !== 'write') throw new Error(`${host} is read-only under the user's rules: clicking, typing and uploading are not allowed there. Do not look for another way to do it.`);
-    hosts.add(host);
-  }
-  for (const host of hosts) {
+  for (const host of await writable(urls)) {
     if (((await writeUntil())[host] ?? 0) > Date.now()) continue;
     const answer = await ask({ kind: 'write', host, action: action.slice(0, 300) });
     notify({ event: { event: 'write-question', site: host, answer: answer ?? 'no answer' } });
@@ -185,11 +177,52 @@ export async function permitWrite(urls: unknown[], action: string): Promise<void
   }
 }
 
+/** Checks that every one of these URLs is on a site open to writing. Returns the sites, and which of them ask before each action. */
+async function writable(urls: unknown[]): Promise<Set<string>> {
+  const asking = new Set<string>();
+  for (const url of urls) {
+    const { host, level } = await levelOf(url);
+    if (!received || host === undefined) throw new Error('Blocked: not a page the rules allow.');
+    if (level === 'auto') continue;
+    if (level !== 'write') throw new Error(`${host} is read-only under the user's rules: clicking, typing and uploading are not allowed there. Do not look for another way to do it.`);
+    asking.add(host);
+  }
+  return asking;
+}
+
+/**
+ * Resolves if the agent may put this file into a page on these sites. The sites must be open to
+ * writing, and then the user is asked every single time, whatever the site's level and whatever
+ * they allowed earlier: a file leaving the computer is not something to wave through for 15
+ * minutes. The window shows the file's real path, which is also what is returned and uploaded.
+ */
+export async function permitUpload(urls: unknown[], action: string, describe: () => Promise<FileInfo>): Promise<FileInfo> {
+  // The sites are checked before the file is looked at: on a site where uploading is not allowed
+  // anyway, the agent learns nothing about what is on the disk.
+  await writable(urls);
+  const file = await describe();
+  const host = hostOf(urls.at(-1)) ?? '';
+  // A name starting with a dot is how keys, tokens and settings are usually stored.
+  const hidden = file.path.split('/').some((part) => part.startsWith('.') && part.length > 1);
+  const answer = await ask({ kind: 'upload', host, action: action.slice(0, 300), path: file.path, size: file.size, hidden });
+  notify({ event: { event: 'upload-question', site: host, path: file.path, answer: answer ?? 'no answer' } });
+  if (answer === 'allow') return file;
+  throw new Error(
+    answer === 'deny'
+      ? `The user refused to upload that file to ${host}. Do not try again unless the user asks you to.`
+      : `The user did not allow the upload to ${host}: the question in Chrome was closed or not answered. Do not try again unless the user asks you to.`,
+  );
+}
+
 // ---- Confirmation windows ------------------------------------------------------------------------
 
-export type Prompt = { kind: 'site'; host: string; url: string } | { kind: 'rules'; changes: Raise[] } | { kind: 'write'; host: string; action: string };
+export type Prompt =
+  | { kind: 'site'; host: string; url: string }
+  | { kind: 'rules'; changes: Raise[] }
+  | { kind: 'write'; host: string; action: string }
+  | { kind: 'upload'; host: string; action: string; path: string; size: number; hidden: boolean };
 
-const ANSWERS: Record<Prompt['kind'], string[]> = { site: ['block', 'read', 'write'], rules: ['approve', 'reject'], write: ['deny', 'once', 'allow'] };
+const ANSWERS: Record<Prompt['kind'], string[]> = { site: ['block', 'read', 'write'], rules: ['approve', 'reject'], write: ['deny', 'once', 'allow'], upload: ['deny', 'allow'] };
 const open = new Map<string, { prompt: Prompt; done(answer: string | undefined): void }>();
 
 /** Opens a window with the question and resolves with the button pressed, or undefined if the window was closed or time ran out. */

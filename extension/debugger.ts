@@ -1,6 +1,7 @@
 // The only file that talks to chrome.debugger. The debugger can do anything to a page, so what is
-// sent through it is a short fixed list: real input events and a screenshot. In particular nothing
-// here can run script in a page (no Runtime.*), read its network traffic, or read its cookies.
+// sent through it is a short fixed list: real input events, a screenshot, putting a file the user
+// approved into a file field, and answering a dialog. In particular nothing here can run script in
+// a page (no Runtime.*), read its network traffic, or read its cookies.
 
 const ALLOWED = new Set([
   'Emulation.setFocusEmulationEnabled', // background tabs otherwise behave as if nobody is looking
@@ -8,6 +9,11 @@ const ALLOWED = new Set([
   'Input.dispatchKeyEvent',
   'Input.insertText',
   'Page.captureScreenshot',
+  'Page.enable', // needed to hear about dialogs and file choosers
+  'Page.setInterceptFileChooserDialog', // a click on "attach a file" must not open the system's file window
+  'Page.getFrameTree', // to check which frame asked for a file
+  'Page.handleJavaScriptDialog',
+  'DOM.setFileInputFiles',
 ]);
 
 /** Chrome shows a "started debugging this browser" bar while attached. Detaching when idle lets it go away. */
@@ -23,9 +29,12 @@ function attach(tabId: number): Promise<void> {
     existing.timer = idle();
     return existing.ready;
   }
+  const command = (method: string, params: object = {}) => chrome.debugger.sendCommand({ tabId }, method, params);
   const ready = chrome.debugger
     .attach({ tabId }, '1.3')
-    .then(() => chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true }))
+    .then(() => command('Emulation.setFocusEmulationEnabled', { enabled: true }))
+    .then(() => command('Page.enable'))
+    .then(() => command('Page.setInterceptFileChooserDialog', { enabled: true }))
     .then(() => {});
   attached.set(tabId, { ready, timer: idle() });
   ready.catch(() => attached.delete(tabId));
@@ -39,6 +48,64 @@ export async function send<T = unknown>(tabId: number, method: string, params: o
   return (await chrome.debugger.sendCommand({ tabId }, method, params)) as T;
 }
 
+// ---- What Chrome reports back --------------------------------------------------------------------
+
+export type Dialog = { type: string; message: string };
+/** A page asked for a file. `frame` is the debugger's own id for the frame that asked. */
+export type Chooser = { frame: string; node: number; multiple: boolean; at: number };
+
+const dialogs = new Map<number, Dialog>();
+const choosers = new Map<number, Chooser>();
+const waiting = new Set<{ tabId: number; kind: 'dialog' | 'chooser'; resolve(): void }>();
+
+function wake(tabId: number, kind: 'dialog' | 'chooser'): void {
+  for (const waiter of waiting) {
+    if (waiter.tabId !== tabId || waiter.kind !== kind) continue;
+    waiting.delete(waiter);
+    waiter.resolve();
+  }
+}
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const tabId = source.tabId;
+  if (tabId === undefined) return;
+  const event = (params ?? {}) as Record<string, unknown>;
+  if (method === 'Page.javascriptDialogOpening') {
+    dialogs.set(tabId, { type: String(event.type), message: String(event.message ?? '').slice(0, 1000) });
+    wake(tabId, 'dialog');
+  } else if (method === 'Page.javascriptDialogClosed') {
+    dialogs.delete(tabId);
+  } else if (method === 'Page.fileChooserOpened' && typeof event.backendNodeId === 'number') {
+    choosers.set(tabId, { frame: String(event.frameId), node: event.backendNodeId, multiple: event.mode === 'selectMultiple', at: Date.now() });
+    wake(tabId, 'chooser');
+  }
+});
+
+/** The dialog (alert, confirm, prompt) that is open on a tab and blocking its page, if the debugger saw one open. */
+export const dialogOn = (tabId: number): Dialog | undefined => dialogs.get(tabId);
+
+/** Resolves when a dialog opens on the tab. */
+export function dialogOpens(tabId: number): Promise<void> {
+  if (dialogs.has(tabId)) return Promise.resolve();
+  return new Promise((resolve) => waiting.add({ tabId, kind: 'dialog', resolve }));
+}
+
+/** The file chooser a page opened at or after `since`, waiting up to `ms` for one. */
+export async function chooserSince(tabId: number, since: number, ms: number): Promise<Chooser | undefined> {
+  const fresh = () => {
+    const chooser = choosers.get(tabId);
+    return chooser && chooser.at >= since ? chooser : undefined;
+  };
+  if (!fresh() && ms > 0) {
+    await new Promise<void>((resolve) => {
+      const waiter = { tabId, kind: 'chooser' as const, resolve };
+      waiting.add(waiter);
+      setTimeout(() => (waiting.delete(waiter), resolve()), ms);
+    });
+  }
+  return fresh();
+}
+
 let userStopped: () => void = () => {};
 /** Called when the user presses "Cancel" on Chrome's debugging bar: they want the agent to stop. */
 export function onUserStop(stopped: () => void): void {
@@ -50,5 +117,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   const entry = attached.get(source.tabId);
   if (entry) clearTimeout(entry.timer);
   attached.delete(source.tabId);
+  dialogs.delete(source.tabId);
+  choosers.delete(source.tabId);
   if (reason === 'canceled_by_user') userStopped();
 });

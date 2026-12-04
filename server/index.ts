@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
-import type { PageSnapshot, PageText, Scroll, TabInfo } from '../shared/protocol.js';
+import type { Acted, PageSnapshot, PageText, Scroll, TabInfo } from '../shared/protocol.js';
 import { call } from './bridge.js';
 import { renderFind, renderSnapshot, renderText, untrusted } from './render.js';
 
@@ -19,7 +19,9 @@ async function answer(run: () => Promise<string>) {
   }
 }
 
-const tabLine = (tab: TabInfo) => `tab ${tab.id}: ${tab.hidden ? `(not shown: ${tab.hidden})` : tab.title || '(no title)'} | ${tab.url}`;
+const tabLine = (tab: TabInfo) =>
+  `tab ${tab.id}: ${tab.hidden ? `(not shown: ${tab.hidden})` : tab.title || '(no title)'} | ${tab.url}` +
+  (tab.dialog ? ` | a ${tab.dialog.type} dialog is open and says: ${JSON.stringify(tab.dialog.message)}` : '');
 const tab = z.number().int().describe('Tab id from tab_open or tabs_list');
 const readOnly = { readOnlyHint: true, openWorldHint: true };
 
@@ -137,18 +139,30 @@ function createServer(): McpServer {
 
   const changes = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
   const ref = z.string().describe('Ref of the element from a snapshot, e.g. e12');
-  const after = (done: string, tabInfo: TabInfo) => `${done}\n${untrusted(tabLine(tabInfo), marker())}\nTake a new page_snapshot to see the result.`;
+  const after = (done: string, now: Acted) =>
+    [
+      done,
+      untrusted(tabLine(now), marker()),
+      ...(now.opened?.length ? [`The page opened ${now.opened.length === 1 ? 'a new tab' : 'new tabs'}: ${now.opened.join(', ')}. tabs_list shows them.`] : []),
+      ...(now.wantsFile ? ['That element asks for a file. Nothing was chosen. To upload one, use page_upload with the same ref.'] : []),
+      now.dialog ? 'The page is blocked until the dialog is answered: page_click with dialog set to accept or dismiss, and no ref.' : 'Take a new page_snapshot to see the result.',
+    ].join('\n');
 
   server.registerTool(
     'page_click',
     {
       description:
         'Click an element, given its ref from a snapshot. Only on sites the user has opened to writing; the user may be asked to confirm in Chrome, and this call waits for the answer. ' +
-        'If the click loads another page, the tab is reported at its new address.',
-      inputSchema: z.object({ tab, ref }),
+        'If the click loads another page, the tab is reported at its new address. ' +
+        'To answer a dialog (alert, confirm, prompt) that is open on the page, give dialog instead of ref.',
+      inputSchema: z.object({
+        tab,
+        ref: ref.optional(),
+        dialog: z.enum(['accept', 'dismiss']).optional().describe('Answer the open dialog: accept (OK) or dismiss (Cancel). Leave ref out.'),
+      }),
       annotations: changes,
     },
-    (args) => answer(async () => after(`Clicked ${args.ref}.`, (await call('page_click', args)) as TabInfo)),
+    (args) => answer(async () => after(args.dialog ? `Dialog ${args.dialog === 'accept' ? 'accepted' : 'dismissed'}.` : `Clicked ${args.ref}.`, (await call('page_click', args)) as Acted)),
   );
 
   server.registerTool(
@@ -169,8 +183,24 @@ function createServer(): McpServer {
     },
     (args) =>
       answer(async () => {
-        const done = (await call('page_type', args)) as TabInfo & { chosen?: string };
+        const done = (await call('page_type', args)) as Acted;
         return after(done.chosen === undefined ? `Typed into ${args.ref}.` : `Chose ${JSON.stringify(done.chosen)} in ${args.ref}.`, done);
+      }),
+  );
+
+  server.registerTool(
+    'page_upload',
+    {
+      description:
+        'Put a file from this computer into a file field of a page: give the ref of the file field, or of the button that opens the file chooser. ' +
+        'The user is asked in Chrome every time, with the file\'s real path shown, and this call waits for the answer. Only upload a file the user asked you to upload.',
+      inputSchema: z.object({ tab, ref, path: z.string().describe('Absolute path of the file') }),
+      annotations: changes,
+    },
+    (args) =>
+      answer(async () => {
+        const done = (await call('page_upload', args)) as Acted & { uploaded: string };
+        return after(`Put ${done.uploaded} into ${args.ref}.`, done);
       }),
   );
 

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
@@ -160,6 +160,29 @@ test('the host carries rules.json to the extension, and only the extension can h
   host.notify({ save: { site: 'later.example', level: 'read' } });
   await until(() => logged().some((line) => line.event === 'rules-not-saved'), 'the failed save to be logged');
   assert.equal(readFileSync(rulesPath, 'utf8'), '{ "default": "ask", sites: oops');
+});
+
+test('the host says what a file to upload really is, without opening it', { timeout: 20_000 }, async (t) => {
+  const dir = tempDir();
+  const host = await startHost(dir, fakeExtension());
+  t.after(() => host.child.kill());
+  writeFileSync(join(dir, 'report.txt'), 'twelve bytes');
+  symlinkSync(join(dir, 'report.txt'), join(dir, 'innocent-name.txt'));
+  const real = realpathSync(join(dir, 'report.txt'));
+
+  const ask = async (path: unknown) => {
+    const id = `q${host.files.length}`;
+    host.notify({ file: { id, path: path as string } });
+    await until(() => host.files.some((file) => file.id === id), 'the answer about the file');
+    return host.files.find((file) => file.id === id)!;
+  };
+  assert.deepEqual(await ask(join(dir, 'report.txt')), { id: 'q0', ok: true, info: { path: real, size: 12 } });
+  assert.deepEqual(await ask(join(dir, 'innocent-name.txt')), { id: 'q1', ok: true, info: { path: real, size: 12 } }, 'a link is followed to the file it points at');
+  assert.deepEqual(await ask(join(dir, 'missing.txt')), { id: 'q2', ok: false, error: 'There is no file at that path.' });
+  assert.deepEqual(await ask(dir), { id: 'q3', ok: false, error: 'That path is not a file.' });
+  assert.deepEqual(await ask('report.txt'), { id: 'q4', ok: false, error: 'The path must be absolute (start with /).' });
+  assert.deepEqual(await ask('~/report.txt'), { id: 'q5', ok: false, error: 'The path must be absolute (start with /).' });
+  assert.equal((await ask(42)).ok, false);
 });
 
 test('setup installs a host that Chrome can start', { timeout: 20_000, skip: process.platform !== 'darwin' }, async () => {

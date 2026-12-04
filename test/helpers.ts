@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { frame, unframer } from '../shared/native.js';
-import type { ExtNotice, ExtReply, ExtRequest, RulesPush } from '../shared/protocol.js';
+import type { ExtNotice, ExtReply, ExtRequest, FileReply, RulesPush } from '../shared/protocol.js';
 
 /** Repository root. Tests run from dist/test/. */
 export const root = new URL('../../', import.meta.url);
@@ -62,6 +62,7 @@ export async function startHost(dir: string, extension: (request: ExtRequest) =>
   /** Everything the host sent, in order: rules files as "rules", calls by their tool name. */
   const received: string[] = [];
   const rules: RulesPush['rules'][] = [];
+  const files: FileReply['file'][] = [];
   child.stdout!.on(
     'data',
     unframer((message) => {
@@ -70,6 +71,7 @@ export async function startHost(dir: string, extension: (request: ExtRequest) =>
         rules.push((message as RulesPush).rules);
         return;
       }
+      if ('file' in (message as object)) return void files.push((message as FileReply).file);
       const request = message as ExtRequest;
       received.push(request.tool);
       let reply: ExtReply;
@@ -82,5 +84,5 @@ export async function startHost(dir: string, extension: (request: ExtRequest) =>
     }),
   );
   await until(() => existsSync(join(dir, 'host.sock')), 'the host socket');
-  return { child, received, rules, notify: (notice: ExtNotice) => void child.stdin!.write(frame(notice)) };
+  return { child, received, rules, files, notify: (notice: ExtNotice) => void child.stdin!.write(frame(notice)) };
 }

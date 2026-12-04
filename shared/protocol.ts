@@ -34,7 +34,14 @@ export type ExtNotice =
   /** Write one site's level into rules.json: the user just chose it in a confirmation window. */
   | { save: { site: string; level: string } }
   /** Something for the activity log that is not a tool call: an answer to a question, a rules change. */
-  | { event: Record<string, unknown> };
+  | { event: Record<string, unknown> }
+  /** Look at a file the agent wants to upload. The host answers with a FileReply carrying the same id. */
+  | { file: { id: string; path: string } };
+
+/** What the file really is: its path with every symbolic link followed, and its size. */
+export type FileInfo = { path: string; size: number };
+/** Host → extension: the answer to a `file` notice. */
+export type FileReply = { file: { id: string } & ({ ok: true; info: FileInfo } | { ok: false; error: string }) };
 
 /** One line of a page outline, as produced inside a single frame. */
 export type FrameLine = {
@@ -58,7 +65,24 @@ export type PageSnapshot = { title: string; url: string; scroll: Scroll; lines: 
 export type PageText = { title: string; url: string; text: string; total: number; skipped?: string[] };
 
 /** `hidden` is set, and the title left out, when the tab is on a site the rules do not allow reading. */
-export type TabInfo = { id: number; title: string; url: string; hidden?: string };
+export type TabInfo = {
+  id: number;
+  title: string;
+  url: string;
+  hidden?: string;
+  /** A dialog (alert, confirm, prompt) is open on the tab and blocks its page. Its text comes from the page. */
+  dialog?: { type: string; message: string };
+};
+
+/** What a click or a key press reports besides where the tab is now. */
+export type Acted = TabInfo & {
+  /** Tabs the page opened as a result. They belong to the same session. */
+  opened?: number[];
+  /** The element asked for a file instead of doing anything: page_upload is the tool for it. */
+  wantsFile?: boolean;
+  /** For a dropdown: the option that was chosen. */
+  chosen?: string;
+};
 export type Status = { extension: string; browser: string; rules: string };
 
 export function isRecord(x: unknown): x is Record<string, unknown> {

@@ -20,6 +20,8 @@
     .box { font: 13px/1.5 ui-monospace, monospace; color: var(--text); background: var(--box); border-radius: 6px; padding: 10px 12px; margin: 12px 0; word-break: break-all; }
     .big { font-size: 17px; font-weight: 600; }
     .note { color: var(--note); font-size: 12px; }
+    .warn { color: #d93025; font-weight: 600; }
+    @media (prefers-color-scheme: dark) { .warn { color: #f28b82; } }
     .buttons { display: flex; gap: 8px; margin-top: 18px; flex-wrap: wrap; }
     button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--button-border); color: var(--button-text); background: var(--button); cursor: pointer; }
     button:hover { background: var(--button-hover); }

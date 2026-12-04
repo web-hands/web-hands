@@ -55,6 +55,16 @@ if (!prompt) {
     '시킨 일이 아니라면 거부하세요. 15분간 허용을 누르면 이 사이트에서는 그동안 다시 묻지 않습니다.',
     'Refuse this unless it is what you asked for. "Allow for 15 minutes" stops the questions for this site for that long.',
   );
+} else if (prompt.kind === 'upload') {
+  byId('title').textContent = t('AI 에이전트가 이 컴퓨터의 파일을 올리려고 합니다', 'The AI agent wants to upload a file from this computer');
+  const size = prompt.size < 1024 * 1024 ? `${Math.max(1, Math.round(prompt.size / 1024))} KB` : `${(prompt.size / 1024 / 1024).toFixed(1)} MB`;
+  byId('body').append(element('div', `${prompt.path}  (${size})`, 'box big'), element('div', `→ ${prompt.host}   ${prompt.action}`, 'box'));
+  if (prompt.hidden) byId('body').append(element('p', t('⚠ 숨김 폴더나 숨김 파일입니다. 키나 설정 파일일 수 있습니다.', '⚠ This is a hidden file or inside a hidden folder. It may hold keys or settings.'), 'warn'));
+  byId('buttons').append(button(t('거부', 'Refuse'), 'deny'), button(t('이 파일 올리기 허용', 'Allow uploading this file'), 'allow'));
+  byId('note').textContent = t(
+    '올리라고 시킨 파일이 맞는지 경로를 확인하세요. 업로드는 매번 묻습니다.',
+    'Check that this is the file you asked to upload. Uploads are asked about every time.',
+  );
 } else {
   byId('title').textContent = t('rules.json이 바뀌어 권한이 늘어납니다', 'rules.json changed and would give more permission');
   const list = element('div', '', 'box');

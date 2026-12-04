@@ -26,7 +26,19 @@ export type FakeFrame = { frameId: number; parentFrameId: number; url: string; /
 export function loadExtension(local: Record<string, unknown> = {}) {
   const connections: string[] = [];
   const sent: any[] = []; // everything the worker posts to the native host
-  const port = { onMessage: event(), onDisconnect: event(), postMessage: (message: unknown) => void sent.push(structuredClone(message)) };
+  /** Files the native host would find, by the path the agent gives: the real path (links followed) and the size. */
+  const disk = new Map<string, { path: string; size: number }>([['/Users/me/photo.jpg', { path: '/Users/me/photo.jpg', size: 204800 }]]);
+  const port = {
+    onMessage: event(),
+    onDisconnect: event(),
+    postMessage: (message: any) => {
+      sent.push(structuredClone(message));
+      if (!message.file) return;
+      // The host answers a question about a file.
+      const info = disk.get(message.file.path);
+      setTimeout(() => port.onMessage.fire({ file: info ? { id: message.file.id, ok: true, info } : { id: message.file.id, ok: false, error: 'There is no file at that path.' } }), 1);
+    },
+  };
   const tabs = new Map<number, Tab>();
   const frames = new Map<number, FakeFrame[]>();
   const redirects = new Map<string, string>();
@@ -51,10 +63,20 @@ export function loadExtension(local: Record<string, unknown> = {}) {
     /** Whether the element has the focus now, and whether a click gives it the focus. */
     focused: false,
     clickFocuses: true,
+    /** How long after a click the focus arrives. In a frame from another site it is not at once. */
+    focusAfterMs: 0,
     /** How long the page takes to answer where an element is, and where a click on it leads (a link). */
     slowMs: 0,
     clickLeadsTo: undefined as string | undefined,
+    /** What else a click does: asks for a file (from which frame), opens a dialog, opens a tab. */
+    clickAsksForFile: undefined as string | undefined,
+    clickOpensDialog: undefined as { type: string; message: string } | undefined,
+    clickOpensTab: undefined as number | undefined,
   };
+  const onDebugEvent = event();
+  const onTabCreated = event();
+  /** A command that never answers because a dialog froze the page; answering the dialog releases it. */
+  let frozen: (() => void) | undefined;
   let nextTabId = 100;
   let nextWindowId = 1;
 
@@ -122,6 +144,7 @@ export function loadExtension(local: Record<string, unknown> = {}) {
         return groupId;
       },
       onRemoved: event(),
+      onCreated: onTabCreated,
     },
     tabGroups: { update: async () => {} },
     debugger: {
@@ -132,12 +155,30 @@ export function loadExtension(local: Record<string, unknown> = {}) {
       sendCommand: async ({ tabId }: { tabId: number }, method: string, params: any) => {
         if (!debugging.has(tabId)) throw new Error('Debugger is not attached to the tab');
         commands.push({ tabId, method, params: structuredClone(params) });
-        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased' && page.clickFocuses) page.focused = true;
-        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased' && page.clickLeadsTo) setTimeout(() => load(tabId, page.clickLeadsTo!), 50);
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased' && page.clickFocuses) setTimeout(() => (page.focused = true), page.focusAfterMs);
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+          if (page.clickLeadsTo) setTimeout(() => load(tabId, page.clickLeadsTo!), 50);
+          if (page.clickAsksForFile) onDebugEvent.fire({ tabId }, 'Page.fileChooserOpened', { frameId: page.clickAsksForFile, mode: 'selectSingle', backendNodeId: 77 });
+          if (page.clickOpensTab !== undefined) {
+            tabs.set(page.clickOpensTab, { id: page.clickOpensTab, url: 'https://shop.example/popup', title: 'Popup', active: false, status: 'complete' });
+            onTabCreated.fire({ id: page.clickOpensTab, openerTabId: tabId });
+          }
+          if (page.clickOpensDialog) {
+            onDebugEvent.fire({ tabId }, 'Page.javascriptDialogOpening', page.clickOpensDialog);
+            await new Promise<void>((resolve) => (frozen = resolve)); // the click does not come back while the dialog is open
+          }
+        }
+        if (method === 'Page.handleJavaScriptDialog') {
+          onDebugEvent.fire({ tabId }, 'Page.javascriptDialogClosed', {});
+          frozen?.();
+        }
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'top', url: tabs.get(tabId)!.url }, childFrames: (frames.get(tabId) ?? []).map((frame) => ({ frame: { id: `cdp-${frame.frameId}`, url: frame.url } })) } };
+        }
         return method === 'Page.captureScreenshot' ? { data: 'RkFLRS1KUEVH' } : {};
       },
       onDetach,
-      onEvent: event(),
+      onEvent: onDebugEvent,
     },
     webNavigation: { getAllFrames: async ({ tabId }: { tabId: number }) => framesOf(tabId) },
     scripting: {
@@ -253,7 +294,7 @@ export function loadExtension(local: Record<string, unknown> = {}) {
     chrome, port, tabs, frames, redirects, windows, connections, injections, navigations, onUpdated, onMessage, local, links,
     startTool, result, refusal, pushRules, withRules, question, answer, closeWindow, saved, events,
     accessLevel: () => accessLevel,
-    commands, debugging, page, session, reloads,
+    commands, debugging, page, session, reloads, disk, onTabCreated, onDebugEvent, sent,
     /** The user presses "Cancel" on Chrome's debugging bar. */
     cancelDebugging: (tabId: number) => {
       debugging.delete(tabId);

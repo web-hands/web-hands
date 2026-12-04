@@ -1,12 +1,12 @@
 // Native messaging host. Chrome starts it when the extension connects and stops it by closing stdin.
 // It relays calls from MCP servers (unix socket) to the extension (stdin/stdout) and writes the
 // activity log. stdout belongs to Chrome: never print to it.
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { frame, unframer } from '../shared/native.js';
 import { errorLogPath, logDir, rulesPath, socketPath } from '../shared/paths.js';
-import { isRecord, MAX_MESSAGE_BYTES, type ExtRequest, type Reply, type RulesPush } from '../shared/protocol.js';
+import { isRecord, MAX_MESSAGE_BYTES, type ExtRequest, type FileReply, type Reply, type RulesPush } from '../shared/protocol.js';
 
 type Pending = { socket: net.Socket; id: number; session: string; tool: string; detail: Record<string, unknown>; started: number };
 
@@ -87,10 +87,30 @@ function saveRule(site: unknown, level: unknown): void {
 /** What the activity log keeps of a call's arguments. Typed text is never kept, only its length. */
 function detail(args: Record<string, unknown>): Record<string, unknown> {
   const kept: Record<string, unknown> = {};
-  for (const name of ['url', 'ref', 'key', 'to']) if (typeof args[name] === 'string') kept[name] = (args[name] as string).slice(0, 2000);
+  for (const name of ['url', 'ref', 'key', 'to', 'path', 'dialog']) if (typeof args[name] === 'string') kept[name] = (args[name] as string).slice(0, 2000);
   if (typeof args.text === 'string') kept.chars = args.text.length;
   if (args.select !== undefined) kept.select = true;
   return kept;
+}
+
+// The agent names a file to upload. Before the user is asked, the host says what that name really
+// points at: with symbolic links followed, so the path shown to the user is the file that would go.
+// It only looks; it never opens the file. Chrome reads it if the user says yes.
+function describeFile(id: unknown, path: unknown): void {
+  if (typeof id !== 'string') return;
+  let answer: FileReply['file'];
+  try {
+    if (typeof path !== 'string' || !isAbsolute(path)) throw new Error('The path must be absolute (start with /).');
+    const real = realpathSync(path);
+    const stat = statSync(real);
+    if (!stat.isFile()) throw new Error('That path is not a file.');
+    answer = { id, ok: true, info: { path: real, size: stat.size } };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    answer = { id, ok: false, error: code === 'ENOENT' ? 'There is no file at that path.' : code === 'EACCES' ? 'That file cannot be read.' : (error as Error).message };
+  }
+  const message: FileReply = { file: answer };
+  process.stdout.write(frame(message));
 }
 
 function reply(socket: net.Socket, message: Reply): void {
@@ -158,6 +178,7 @@ function onClient(socket: net.Socket): void {
 function onExtensionMessage(message: unknown): void {
   if (!isRecord(message)) return;
   if (isRecord(message.save)) return saveRule(message.save.site, message.save.level);
+  if (isRecord(message.file)) return describeFile(message.file.id, message.file.path);
   if (isRecord(message.event)) return log({ ...message.event, event: String(message.event.event ?? 'event') });
   if (typeof message.id !== 'number') return;
   if (message.ok === true) finish(message.id, { ok: true, result: message.result });

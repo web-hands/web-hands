@@ -40,7 +40,16 @@
 
   <div id="covered-wrap"><button type="button" id="covered">가려진 버튼</button><div id="cover"></div></div>
 
-  <p><a href="article.html">글로 가는 링크</a></p>
+  <p><a href="article.html">글로 가는 링크</a> <a href="leaf.html" target="_blank">새 탭으로 여는 링크</a></p>
+
+  <label>첨부 <input type="file" id="file"></label>
+  <p id="file-echo">첨부 없음</p>
+  <input type="file" id="hidden-file" style="display:none">
+  <button type="button" id="attach">사진 올리기</button>
+  <p id="attach-echo">사진 없음</p>
+
+  <button type="button" id="ask">물어보는 버튼</button>
+  <p id="ask-echo">대화상자 답 없음</p>
 
   <iframe title="쓰기 되는 프레임" src="{{FRAME}}/frame-write.html?nested"></iframe>
   <iframe title="읽기만 되는 프레임" src="{{OTHER}}/frame-write.html"></iframe>
@@ -67,6 +76,14 @@
     $('editor').addEventListener('input', (e) => { $('editor-echo').textContent = `편집기 내용: ${e.target.textContent}`; });
     $('agree').addEventListener('change', (e) => { $('agree-echo').textContent = e.target.checked ? '동의함' : '동의 안 함'; });
     $('size').addEventListener('change', (e) => { $('size-echo').textContent = `고른 크기: ${e.target.value}`; });
+    const echoFile = (input, out, word) => input.addEventListener('change', async () => {
+      const file = input.files[0];
+      $(out).textContent = file ? `${word}: ${file.name} (${file.size}바이트) 내용: ${(await file.text()).split('\n')[0]}` : `${word} 없음`;
+    });
+    echoFile($('file'), 'file-echo', '첨부');
+    echoFile($('hidden-file'), 'attach-echo', '사진');
+    $('attach').addEventListener('click', () => $('hidden-file').click());
+    $('ask').addEventListener('click', () => { $('ask-echo').textContent = confirm('정말 지울까요?') ? '대화상자 답: 확인' : '대화상자 답: 취소'; });
     $('form').addEventListener('submit', (e) => { e.preventDefault(); $('submitted').textContent = `제출됨: ${$('title').value}`; log(e, 'submit #form'); });
   </script>
 </body>

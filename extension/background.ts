@@ -1,11 +1,11 @@
 // Extension service worker. This is where calls from the agent are checked and carried out.
 // Permissions are added to manifest.json only when a feature needs them.
 import { mergeFrames, parseRef, type FrameResult } from '../shared/frames.js';
-import { HOST_NAME, isRecord, type ExtReply, type FrameSnapshot, type PageSnapshot, type PageText, type RulesPush, type Scroll, type Status, type TabInfo } from '../shared/protocol.js';
+import { HOST_NAME, isRecord, type ExtReply, type Acted, type FileInfo, type FileReply, type FrameSnapshot, type PageSnapshot, type PageText, type RulesPush, type Scroll, type Status, type TabInfo } from '../shared/protocol.js';
 import { hostOf } from '../shared/rules.js';
 import { checkUrl } from '../shared/url.js';
-import { onUserStop, send } from './debugger.js';
-import { forgetWriteAllowances, levelOf, onRulesPush, permit, permitWrite, readable, rulesSettled, rulesStatus, setNotifier } from './permits.js';
+import { chooserSince, dialogOn, dialogOpens, onUserStop, send } from './debugger.js';
+import { forgetWriteAllowances, levelOf, onRulesPush, permit, permitUpload, permitWrite, readable, rulesSettled, rulesStatus, setNotifier } from './permits.js';
 
 // "Cancel" on Chrome's debugging bar is the user saying stop: nothing may be written anywhere until they allow it again.
 onUserStop(() => void forgetWriteAllowances('the user cancelled debugging'));
@@ -29,6 +29,7 @@ function connect(): void {
   opened.onMessage.addListener((message: unknown) => {
     if (!isRecord(message)) return;
     if (isRecord(message.rules)) return onRulesPush(message.rules as RulesPush['rules']);
+    if (isRecord(message.file)) return fileAnswered((message as FileReply).file);
     if (typeof message.id !== 'number') return;
     const id = message.id;
     void handle(message)
@@ -52,6 +53,29 @@ chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
 void chrome.alarms.create('reconnect', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(connect);
+
+// ---- Asking the host about a file ----------------------------------------------------------------
+
+const files = new Map<string, { resolve(info: FileInfo): void; reject(error: Error): void }>();
+
+/** What the path the agent gave really points at, according to the host: symbolic links followed, and the size. */
+function describeFile(path: string): Promise<FileInfo> {
+  return new Promise((resolve, reject) => {
+    if (!port) return reject(new Error('The native host is not connected.'));
+    const id = crypto.randomUUID();
+    files.set(id, { resolve, reject });
+    port.postMessage({ file: { id, path } });
+    setTimeout(() => files.delete(id) && reject(new Error('The native host did not answer about the file.')), 5000);
+  });
+}
+
+function fileAnswered(answer: FileReply['file']): void {
+  const waiting = files.get(answer.id);
+  if (!waiting) return;
+  files.delete(answer.id);
+  if (answer.ok) waiting.resolve(answer.info);
+  else waiting.reject(new Error(answer.error));
+}
 
 // ---- Which session opened which tab ------------------------------------------------------------
 
@@ -78,6 +102,21 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   void withOwners((owners) => {
     delete owners[tabId];
   });
+});
+
+// A tab opened by one of the agent's tabs (a link that opens a new tab, a pop-up) joins the same
+// session, so the agent can follow where its own click led. The rules apply to it like any tab.
+const newlyOpened = new Map<string, number[]>();
+chrome.tabs.onCreated.addListener((tab) => {
+  const { id, openerTabId } = tab;
+  if (id === undefined || openerTabId === undefined) return;
+  void withOwners((owners) => {
+    const session = owners[openerTabId];
+    if (session === undefined) return undefined;
+    owners[id] = session;
+    newlyOpened.set(session, [...(newlyOpened.get(session) ?? []), id]);
+    return session;
+  }).then((session) => (session === undefined ? undefined : addToGroup(session, id)));
 });
 
 function describe(tab: chrome.tabs.Tab): TabInfo {
@@ -170,13 +209,16 @@ async function ownTab(session: string, tabId: unknown): Promise<chrome.tabs.Tab 
 async function ownPage(session: string, tabId: unknown): Promise<number> {
   const tab = await ownTab(session, tabId);
   await permit(tab.url);
+  // While a dialog is open the page answers nothing: every script sent to it would just wait.
+  if (dialogOn(tab.id)) throw new Error('A dialog is open on this page and blocks it. tabs_list shows what it says. Answer it with page_click, giving dialog (accept or dismiss) instead of ref.');
   return tab.id;
 }
 
 /** What the agent is told about a tab. The title comes from the page, so it is left out unless the rules allow reading that site. */
 async function show(tab: chrome.tabs.Tab): Promise<TabInfo> {
   const info = describe(tab);
-  if (await readable(info.url)) return info;
+  const dialog = dialogOn(info.id);
+  if (await readable(info.url)) return dialog ? { ...info, dialog } : info;
   const { host, level } = await levelOf(info.url);
   const hidden = host === undefined ? 'not a web page' : level === 'block' ? `${host} is blocked by the user's rules` : `${host} has not been allowed by the user`;
   return { id: info.id, title: '', url: info.url, hidden };
@@ -337,6 +379,8 @@ type Place = {
   frames: Frames;
   /** What the confirmation window says about the element. */
   label: string;
+  /** For an upload: the file the user approved. */
+  file?: FileInfo;
 };
 
 const inFrame = (place: { tabId: number; frames: Frames }, frameId: number): Target => ({ tabId: place.tabId, documentIds: [place.frames.documents.get(frameId)!] });
@@ -356,7 +400,7 @@ async function one<T, A extends unknown[]>(target: Target, func: (...args: A) =>
  * as well; and on a `write` site the user is asked. Nothing has been sent to the page when this
  * returns or throws.
  */
-async function mayWrite(session: string, tab: unknown, refText: unknown, verb: string): Promise<Place> {
+async function mayWrite(session: string, tab: unknown, refText: unknown, verb: string, uploadPath?: string): Promise<Place> {
   const tabId = await ownPage(session, tab);
   const parsed = parseRef(refText);
   if (!parsed) throw new Error('ref must look like e12 or f3e12, as shown in a snapshot');
@@ -369,14 +413,16 @@ async function mayWrite(session: string, tab: unknown, refText: unknown, verb: s
   // A blank frame has no site of its own: it counts as the nearest frame above it that has one.
   let owner = parsed.frameId;
   while (owner !== 0 && hostOf(frames.urls.get(owner)) === undefined) owner = frames.parents.get(owner) ?? 0;
-  await permitWrite([frames.urls.get(0), frames.urls.get(owner)], `${verb}: ${label}`);
+  const sites = [frames.urls.get(0), frames.urls.get(owner)];
+  const file = uploadPath === undefined ? undefined : await permitUpload(sites, `${verb}: ${label}`, () => describeFile(uploadPath));
+  if (uploadPath === undefined) await permitWrite(sites, `${verb}: ${label}`);
 
   // The user may have taken a while to answer. The page must still be the one that was checked.
   const now = await readableFrames(tabId);
   for (const [frameId, documentId] of frames.documents) {
     if (frameId === 0 || frameId === parsed.frameId) if (now.documents.get(frameId) !== documentId) throw new Error('The page changed while waiting. Take a new snapshot.');
   }
-  return { tabId, frameId: parsed.frameId, ref: parsed.ref, frames, label };
+  return { tabId, frameId: parsed.frameId, ref: parsed.ref, frames, label, ...(file ? { file } : {}) };
 }
 
 /** The frames from the element's own up to the top, each with the token its parent knows it by. */
@@ -448,7 +494,11 @@ async function type(place: Place, args: Record<string, unknown>): Promise<void> 
   // The focus is put on the element with a click, as a person would, and then checked.
   if (!(await hasFocus(place))) {
     await click(place);
-    if (!(await hasFocus(place))) throw new Error('Could not put the cursor in that element, so nothing was typed. Take a new snapshot.');
+    // The focus does not move the instant the click is sent, least of all into a frame from
+    // another site, where Chrome passes it between processes. Give it up to a second.
+    let focused = false;
+    for (let tries = 0; tries < 20 && !(focused = await hasFocus(place)); tries++) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (!focused) throw new Error('Could not put the cursor in that element, so nothing was typed. Take a new snapshot.');
   }
   if (args.clear === true) {
     // Select everything in the field; what is typed next replaces it.
@@ -479,6 +529,40 @@ async function screenshot(tabId: number): Promise<{ image: string; mimeType: str
   // The same checks again: the picture is of whatever the tab showed when it was taken.
   if ((await check()) !== url) throw new Error('The page changed while the screenshot was taken. Try again.');
   return { image: data, mimeType: 'image/jpeg', url };
+}
+
+/**
+ * Runs an action that may make the page do anything: load another page, open a dialog, open tabs,
+ * ask for a file. Returns when the page has settled or a dialog has opened (a dialog freezes the
+ * page, and the command that caused it never comes back until the dialog is answered).
+ */
+async function acted(session: string, tabId: number, action: () => Promise<void>): Promise<Acted> {
+  const since = Date.now();
+  newlyOpened.delete(session);
+  const settled = navigated(tabId, action, 500);
+  settled.catch(() => {});
+  await Promise.race([settled, dialogOpens(tabId)]);
+  const opened = newlyOpened.get(session);
+  newlyOpened.delete(session);
+  const wantsFile = (await chooserSince(tabId, since, 0)) !== undefined;
+  return { ...(await arrived(tabId)), ...(opened?.length ? { opened } : {}), ...(wantsFile ? { wantsFile } : {}) };
+}
+
+async function upload(place: Place, file: FileInfo): Promise<void> {
+  // The element is clicked like any other. With the debugger attached, Chrome reports that the
+  // page wants a file instead of opening the system's file window.
+  const since = Date.now();
+  await click(place);
+  const chooser = await chooserSince(place.tabId, since, 3000);
+  if (!chooser) throw new Error('Clicking that element did not ask for a file, so nothing was uploaded. Give the ref of the file field or of the button that opens it. A file field inside a frame from another site is not supported.');
+
+  // The request must come from the frame the user was asked about, not from some other frame that happened to ask at that moment.
+  type Tree = { frame: { id: string; url: string }; childFrames?: Tree[] };
+  const { frameTree } = await send<{ frameTree: Tree }>(place.tabId, 'Page.getFrameTree');
+  const find = (tree: Tree): string | undefined => (tree.frame.id === chooser.frame ? tree.frame.url : tree.childFrames?.map(find).find((url) => url !== undefined));
+  if (find(frameTree) !== place.frames.urls.get(place.frameId)) throw new Error('A different frame asked for the file than the one that was approved. Nothing was uploaded.');
+
+  await send(place.tabId, 'DOM.setFileInputFiles', { files: [file.path], backendNodeId: chooser.node });
 }
 
 // ---- Tools -------------------------------------------------------------------------------------
@@ -573,10 +657,24 @@ async function handle(request: Record<string, unknown>): Promise<unknown> {
     case 'page_screenshot':
       return screenshot(await ownPage(session, args.tab));
     case 'page_click': {
+      if (args.dialog !== undefined) {
+        if (args.dialog !== 'accept' && args.dialog !== 'dismiss') throw new Error('dialog must be accept or dismiss');
+        const tab = await ownTab(session, args.tab);
+        await permit(tab.url);
+        // Dismissing is what gets a stuck page moving again and commits to nothing. Accepting says
+        // yes to whatever the page asked ("Delete?", "Leave?"), so it is a write like any other.
+        if (args.dialog === 'accept') await permitWrite([tab.url], `Accept the dialog: ${JSON.stringify(dialogOn(tab.id)?.message.slice(0, 200) ?? '')}`);
+        return acted(session, tab.id, () => send(tab.id, 'Page.handleJavaScriptDialog', { accept: args.dialog === 'accept' }).then(() => {}));
+      }
       const place = await mayWrite(session, args.tab, args.ref, 'Click');
       // A click may load another page. Wherever the tab ends up is judged like any other arrival.
-      await navigated(place.tabId, () => click(place), 500);
-      return arrived(place.tabId);
+      return acted(session, place.tabId, () => click(place));
+    }
+    case 'page_upload': {
+      if (typeof args.path !== 'string') throw new Error('path must be the absolute path of a file');
+      const place = await mayWrite(session, args.tab, args.ref, 'Upload a file with', args.path);
+      await upload(place, place.file!);
+      return { ...(await arrived(place.tabId)), uploaded: place.file!.path };
     }
     case 'page_type': {
       if (args.select !== undefined) {
@@ -588,8 +686,8 @@ async function handle(request: Record<string, unknown>): Promise<unknown> {
       if (typeof args.text !== 'string' && typeof args.key !== 'string' && args.clear !== true) throw new Error('Give text, key, clear or select');
       const what = [typeof args.text === 'string' ? `Type ${args.text.length} characters` : '', args.clear === true ? 'clear' : '', typeof args.key === 'string' ? `press ${args.key}` : ''].filter(Boolean).join(', ');
       const place = await mayWrite(session, args.tab, args.ref, `${what} in`);
-      if (typeof args.key === 'string') await navigated(place.tabId, () => type(place, args), 500);
-      else await type(place, args);
+      if (typeof args.key === 'string') return acted(session, place.tabId, () => type(place, args));
+      await type(place, args);
       return arrived(place.tabId);
     }
     default:

@@ -5,7 +5,7 @@
 // The first run needs you: Chrome asks about three local addresses, and the script tells you which
 // button to press for each. Your answers are saved in rules.json like any others, so later runs
 // ask nothing. It never edits rules.json itself.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -69,6 +69,12 @@ Later, when the script starts clicking, a different window asks whether the agen
 localhost and on frame.localhost. Answer both with:
 
   15분간 허용 / Allow for 15 minutes
+
+Two more windows ask about uploading test/pages/upload-sample.txt. Answer both with:
+
+  이 파일 올리기 허용 / Allow uploading this file
+
+Chrome shows a "started debugging this browser" bar while this runs. Do not press its Cancel.
 
 Waiting for your answers. A window closes by itself after 90 seconds.
 `);
@@ -274,12 +280,62 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   const readOnlyFrame = await mcp.tool('page_click', { tab, ref: frameButtons[2] });
   check(readOnlyFrame.isError === true && text(readOnlyFrame).includes('127.0.0.1 is read-only'), 'a click inside a frame from a read-only site is refused', text(readOnlyFrame));
   const frameInput = refOf(page, 'textbox "프레임 안 입력"');
-  await mcp.tool('page_type', { tab, ref: frameInput, text: '프레임에 쓴 글' });
+  const typedInFrame = await mcp.tool('page_type', { tab, ref: frameInput, text: '프레임에 쓴 글' });
+  check(typedInFrame.isError !== true, 'page_type into a field inside a frame from another site', text(typedInFrame));
+  const nestedInput = [...page.matchAll(/textbox "프레임 안 입력" \[(f\d+e\d+)\]/g)].map((match) => match[1]!)[1];
+  const typedNested = await mcp.tool('page_type', { tab, ref: nestedInput, text: '더 안쪽에 쓴 글' });
+  check(typedNested.isError !== true, 'page_type into a field inside a frame nested in that frame', text(typedNested));
   page = await see();
   check((page.match(/프레임 안 눌린 횟수: 1 trusted=true/g) ?? []).length === 2, 'each of the two frames received exactly one real click', page);
   has(page, '프레임 안 눌린 횟수: 0', 'the read-only frame received none');
   has(page, '프레임 안 입력값: 프레임에 쓴 글', 'text typed into a field inside a frame arrives there');
+  has(page, '프레임 안 입력값: 더 안쪽에 쓴 글', 'and so does text typed into the nested frame');
   has(page, '눌린 횟수: 2', 'and the clicks in frames did not land on the page around them');
+
+  console.log('\nupload (answer both windows with "이 파일 올리기 허용")');
+  const sample = join(repo, 'test', 'pages', 'upload-sample.txt');
+  const sampleEcho = `upload-sample.txt (${statSync(sample).size}바이트) 내용: web-hands upload sample`;
+  const uploaded = await mcp.tool('page_upload', { tab, ref: refOf(page, 'file input "첨부"'), path: sample });
+  check(uploaded.isError !== true && text(uploaded).includes('upload-sample.txt'), 'page_upload into a file field, after your confirmation', text(uploaded));
+  has(await see(), `첨부: ${sampleEcho}`, 'the page received the file, with its content');
+  const plain = await mcp.tool('page_click', { tab, ref: refOf(page, 'button "사진 올리기"') });
+  has(text(plain), 'That element asks for a file. Nothing was chosen.', 'a plain click on an upload button says it wants a file (and no system file window opens)');
+  has(await see(), '사진 없음', 'and chooses nothing');
+  const viaButton = await mcp.tool('page_upload', { tab, ref: refOf(page, 'button "사진 올리기"'), path: sample });
+  check(viaButton.isError !== true, 'page_upload through a button that opens a hidden file field', text(viaButton));
+  has(await see(), `사진: ${sampleEcho}`, 'the hidden field received the file');
+  const noFile = await mcp.tool('page_upload', { tab, ref: refOf(page, 'button "사진 올리기"'), path: join(repo, 'no-such-file.txt') });
+  check(noFile.isError === true && text(noFile).includes('There is no file at that path'), 'a file that does not exist is an error, with no window', text(noFile));
+  const notAField = await mcp.tool('tab_open', { url: `${originA}/write.html` });
+  const readOnlyTab = Number(/Opened tab (\d+)/.exec(text(notAField))?.[1]);
+  tabs.push(readOnlyTab);
+  const roPage = text(await mcp.tool('page_snapshot', { tab: readOnlyTab, all: true }));
+  const roUpload = await mcp.tool('page_upload', { tab: readOnlyTab, ref: refOf(roPage, 'file input "첨부"'), path: sample });
+  check(roUpload.isError === true && text(roUpload).includes('127.0.0.1 is read-only'), 'an upload to a read-only site is refused, with no window', text(roUpload));
+  await mcp.tool('tab_close', { tab: readOnlyTab }).then(() => tabs.splice(tabs.indexOf(readOnlyTab), 1));
+
+  console.log('\ndialogs');
+  const asked = await mcp.tool('page_click', { tab, ref: refOf(page, 'button "물어보는 버튼"') });
+  has(text(asked), 'a confirm dialog is open and says: "정말 지울까요?"', 'a click that opens a dialog reports the dialog');
+  const stuck = await mcp.tool('page_snapshot', { tab });
+  check(stuck.isError === true && text(stuck).includes('A dialog is open on this page and blocks it'), 'while it is open, the page cannot be read', text(stuck));
+  has(text(await mcp.tool('tabs_list')), 'a confirm dialog is open and says: "정말 지울까요?"', 'tabs_list shows what the dialog says');
+  has(text(await mcp.tool('page_click', { tab, dialog: 'dismiss' })), 'Dialog dismissed.', 'dismissing the dialog');
+  has(await see(), '대화상자 답: 취소', 'the page got "Cancel"');
+  await mcp.tool('page_click', { tab, ref: refOf(page, 'button "물어보는 버튼"') });
+  has(text(await mcp.tool('page_click', { tab, dialog: 'accept' })), 'Dialog accepted.', 'accepting the dialog');
+  has(await see(), '대화상자 답: 확인', 'the page got "OK"');
+
+  console.log('\na link that opens a new tab');
+  const popped = await mcp.tool('page_click', { tab, ref: refOf(page, 'link "새 탭으로 여는 링크"') });
+  const newTab = Number(/opened a new tab: (\d+)/.exec(text(popped))?.[1]);
+  check(newTab > 0, 'the click reports the tab the page opened', text(popped));
+  if (newTab) {
+    tabs.push(newTab);
+    has(text(await mcp.tool('page_snapshot', { tab: newTab })), 'button "가장 안쪽 버튼"', 'the new tab belongs to this session and can be read');
+    await mcp.tool('tab_close', { tab: newTab }).then(() => tabs.splice(tabs.indexOf(newTab), 1));
+  }
+  page = await see();
 
   console.log('\nscreenshot');
   const shot = await mcp.tool('page_screenshot', { tab });

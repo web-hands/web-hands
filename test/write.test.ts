@@ -195,6 +195,14 @@ test('text is typed only where the cursor is known to be', async () => {
   assert.deepEqual(commands[3]!.params, { text: '안녕하세요' });
   assert.equal(commands[4]!.params.key, 'Enter');
 
+  // The focus arrives a moment after the click, as it does in a frame from another site: the text waits for it.
+  commands.length = 0;
+  page.focused = false;
+  page.focusAfterMs = 300;
+  await result('session-a', 'page_type', { tab: 100, ref: 'e1', text: 'late focus' });
+  assert.deepEqual(methods(commands).slice(-1), ['Input.insertText']);
+  page.focusAfterMs = 0;
+
   // Already focused: no click. clear selects what is there so the text replaces it.
   commands.length = 0;
   await result('session-a', 'page_type', { tab: 100, ref: 'e1', text: 'new', clear: true });
@@ -283,12 +291,182 @@ test('the debugger is only ever sent the commands on the list', async () => {
   const bundle = readFileSync(built('extension/background.js'), 'utf8');
   // Every string in the bundle that looks like a debugger command ("Domain.method").
   const named = [...new Set([...bundle.matchAll(/["'`]([A-Z][A-Za-z]+\.[a-z][A-Za-z]+)["'`]/g)].map((match) => match[1]!))].sort();
-  assert.deepEqual(named, ['Emulation.setFocusEmulationEnabled', 'Input.dispatchKeyEvent', 'Input.dispatchMouseEvent', 'Input.insertText', 'Page.captureScreenshot']);
+  assert.deepEqual(named, [
+    'DOM.setFileInputFiles',
+    'Emulation.setFocusEmulationEnabled',
+    'Input.dispatchKeyEvent',
+    'Input.dispatchMouseEvent',
+    'Input.insertText',
+    'Page.captureScreenshot',
+    'Page.enable',
+    'Page.fileChooserOpened', // an event the worker listens for, not a command
+    'Page.getFrameTree',
+    'Page.handleJavaScriptDialog',
+    'Page.javascriptDialogClosed', // event
+    'Page.javascriptDialogOpening', // event
+    'Page.setInterceptFileChooserDialog',
+  ]);
   assert.doesNotMatch(bundle, /Runtime\.|Network\.|Fetch\.|Storage\.getCookies|Target\./, 'nothing that runs script in a page, or reads its traffic or cookies');
 
   const { commands, startTool, answer } = await open({});
   const call = startTool('session-a', 'page_click', { tab: 100, ref: 'e1' });
   await answer('once');
   await call;
-  assert.equal(commands[0]!.method, 'Emulation.setFocusEmulationEnabled');
+  assert.deepEqual(commands.slice(0, 3).map((c) => c.method), ['Emulation.setFocusEmulationEnabled', 'Page.enable', 'Page.setInterceptFileChooserDialog']);
+});
+
+// ---- Uploads, dialogs, tabs the page opens ---------------------------------------------------------
+
+test('an upload is asked about every time, with the file\'s real path, whatever was allowed before', async () => {
+  const { page, disk, commands, sent, session, startTool, result, refusal, question, answer, closeWindow, events } = await open({ 'bot.example': 'auto' });
+  page.clickAsksForFile = 'top';
+  disk.set('/Users/me/link-to-key', { path: '/Users/me/.ssh/id_ed25519', size: 411 });
+  session.writeUntil = { 'shop.example': Date.now() + 600_000 }; // "allow for 15 minutes" is in effect
+  const sets = () => commands.filter((c) => c.method === 'DOM.setFileInputFiles');
+
+  let call = startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' });
+  assert.deepEqual((await question()).prompt, { kind: 'upload', host: 'shop.example', action: 'Upload a file with: button "in https://shop.example/"', path: '/Users/me/photo.jpg', size: 204800, hidden: false });
+  assert.deepEqual(inputs(commands), [], 'nothing is clicked while the question is open');
+  await answer('allow');
+  assert.equal((await call as { result: { uploaded: string } }).result.uploaded, '/Users/me/photo.jpg');
+  assert.deepEqual(sets().map((c) => c.params), [{ files: ['/Users/me/photo.jpg'], backendNodeId: 77 }]);
+
+  // The path the agent gave is a link to something else: the window shows, and Chrome is given, the real file.
+  call = startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/link-to-key' });
+  const { prompt } = await question();
+  assert.equal(prompt.path, '/Users/me/.ssh/id_ed25519');
+  assert.equal(prompt.hidden, true, 'and it is flagged as a hidden file');
+  await answer('deny');
+  assert.match((await call as { error: string }).error, /The user refused to upload that file/);
+  call = startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' });
+  await closeWindow();
+  assert.match((await call as { error: string }).error, /did not allow the upload/);
+  assert.equal(sets().length, 1, 'no file was set after a refusal');
+
+
+  // When such a file is allowed, what goes to the page is the real file that was shown, not the name the agent gave.
+  disk.set('/Users/me/alias.jpg', { path: '/Volumes/photos/real.jpg', size: 1000 });
+  call = startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/alias.jpg' });
+  assert.equal((await question()).prompt.path, '/Volumes/photos/real.jpg');
+  await answer('allow');
+  await call;
+  assert.deepEqual(sets().at(-1)!.params.files, ['/Volumes/photos/real.jpg']);
+
+  // Even on a site where everything else needs no confirmation.
+  await result('session-a', 'tab_navigate', { tab: 100, url: 'https://bot.example/' });
+  call = startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' });
+  assert.equal((await question()).prompt.host, 'bot.example');
+  await answer('allow');
+  await call;
+
+  // A file that is not there: the agent is told, and the user is not bothered.
+  assert.match(await refusal('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/missing.txt' }), /There is no file at that path/);
+  for (const path of [undefined, 7]) await refusal('session-a', 'page_upload', { tab: 100, ref: 'e1', path });
+  assert.deepEqual(events().filter((event) => event.event === 'upload-question').map((event) => `${event.path}: ${event.answer}`), [
+    '/Users/me/photo.jpg: allow',
+    '/Users/me/.ssh/id_ed25519: deny',
+    '/Users/me/photo.jpg: no answer',
+    '/Volumes/photos/real.jpg: allow',
+    '/Users/me/photo.jpg: allow',
+  ]);
+  assert.equal(sent.filter((message) => message.file).length, 6);
+});
+
+test('on a site where uploading is not allowed, the disk is not even looked at', async () => {
+  const { sent, windows, commands, frames, refusal, startTool, answer } = await open({ 'shop.example': 'read', 'up.example': 'write', 'pay.example': 'read' });
+  assert.match(await refusal('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' }), /read-only/);
+  assert.match(await refusal('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/missing.txt' }), /read-only/, 'the answer does not depend on whether the file exists');
+  assert.match(await refusal('session-b', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' }), /not one of this session/);
+  assert.deepEqual(sent.filter((message) => message.file), []);
+  assert.equal(windows.size, 0);
+  assert.deepEqual(commands, []);
+
+  // The file field asks from a different frame than the one the user approved: nothing is uploaded.
+  const extension = await open({});
+  extension.frames.set(100, [{ frameId: 4, parentFrameId: 0, url: 'https://shop.example/widget' }]);
+  extension.page.clickAsksForFile = 'cdp-4';
+  let call = extension.startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' });
+  await extension.answer('allow');
+  assert.match((await call as { error: string }).error, /different frame asked for the file/);
+  // The element does not ask for a file at all.
+  extension.page.clickAsksForFile = undefined;
+  call = extension.startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' });
+  await extension.answer('allow');
+  assert.match((await call as { error: string }).error, /did not ask for a file/);
+  assert.deepEqual(extension.commands.filter((c) => c.method === 'DOM.setFileInputFiles'), []);
+  void frames; void startTool; void answer;
+});
+
+test('a click that asks for a file, or opens a tab, says so', async () => {
+  const { page, commands, tabs, startTool, result, answer } = await open({});
+  const call = startTool('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  await answer('allow');
+  await call;
+
+  page.clickAsksForFile = 'top';
+  assert.equal((await result('session-a', 'page_click', { tab: 100, ref: 'e1' })).wantsFile, true);
+  assert.deepEqual(commands.filter((c) => c.method === 'DOM.setFileInputFiles'), [], 'a plain click never chooses a file');
+
+  // The page opens a tab: it joins the session that clicked, in its tab group, under the same rules.
+  page.clickAsksForFile = undefined;
+  page.clickOpensTab = 300;
+  assert.deepEqual((await result('session-a', 'page_click', { tab: 100, ref: 'e1' })).opened, [300]);
+  assert.deepEqual((await result('session-a', 'tabs_list')).map((tab: { id: number }) => tab.id), [100, 300]);
+  assert.deepEqual(await result('session-b', 'tabs_list'), []);
+  assert.equal(tabs.get(300)!.groupId, tabs.get(100)!.groupId);
+});
+
+test('a tab the user opens, or one opened from a tab that is not the agent\'s, is not taken over', async () => {
+  const { tabs, onTabCreated, result } = await open({});
+  tabs.set(50, { id: 50, url: 'https://shop.example/user', title: 'User', active: true, status: 'complete' });
+  tabs.set(51, { id: 51, url: 'https://shop.example/from-user', title: 'From user', active: true, status: 'complete' });
+  onTabCreated.fire({ id: 50 }); // no opener
+  onTabCreated.fire({ id: 51, openerTabId: 50 }); // opened from the user's own tab
+  await sleep(20);
+  assert.deepEqual((await result('session-a', 'tabs_list')).map((tab: { id: number }) => tab.id), [100]);
+});
+
+test('a dialog blocks the page until it is answered; accepting it is a write, dismissing it is not', async () => {
+  const { page, commands, windows, session, pushRules, startTool, result, refusal, question, answer } = await open({});
+  let call = startTool('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  await answer('allow');
+  await call;
+
+  // The click opens "Delete everything?". The click never comes back, but the call does, with the dialog.
+  page.clickOpensDialog = { type: 'confirm', message: 'Delete everything?' };
+  const dialog = { type: 'confirm', message: 'Delete everything?' };
+  assert.deepEqual((await result('session-a', 'page_click', { tab: 100, ref: 'e1' })).dialog, dialog);
+  assert.deepEqual((await result('session-a', 'tabs_list'))[0].dialog, dialog);
+  page.clickOpensDialog = undefined;
+  for (const [tool, args] of [['page_snapshot', {}], ['page_text', {}], ['page_type', { ref: 'e1', text: 'x' }], ['page_click', { ref: 'e1' }], ['page_screenshot', {}]] as const) {
+    assert.match(await refusal('session-a', tool, { tab: 100, ...args }), /A dialog is open on this page and blocks it/);
+  }
+  await refusal('session-a', 'page_click', { tab: 100, dialog: 'maybe' });
+  await refusal('session-b', 'page_click', { tab: 100, dialog: 'dismiss' });
+
+  // Accepting needs the user's say like any write: here the 15 minutes have run out.
+  session.writeUntil = {};
+  call = startTool('session-a', 'page_click', { tab: 100, dialog: 'accept' });
+  assert.deepEqual((await question()).prompt, { kind: 'write', host: 'shop.example', action: 'Accept the dialog: "Delete everything?"' });
+  await answer('deny');
+  await call;
+  assert.deepEqual(commands.filter((c) => c.method === 'Page.handleJavaScriptDialog'), []);
+
+  // Dismissing asks nobody, and works even where writing is not allowed.
+  pushRules({ sites: { 'shop.example': 'read' } });
+  assert.match(await refusal('session-a', 'page_click', { tab: 100, dialog: 'accept' }), /read-only/);
+  assert.equal((await result('session-a', 'page_click', { tab: 100, dialog: 'dismiss' })).dialog, undefined);
+  assert.deepEqual(commands.filter((c) => c.method === 'Page.handleJavaScriptDialog').map((c) => c.params), [{ accept: false }]);
+  assert.equal(windows.size, 0);
+  assert.equal((await result('session-a', 'page_snapshot', { tab: 100 })).url, 'https://shop.example/', 'the page can be read again');
+});
+
+test('what a dialog says is not passed on from a site that may not be read', async () => {
+  const { page, tabs, startTool, result, answer } = await open({ 'bank.example': 'block' });
+  page.clickOpensDialog = { type: 'alert', message: 'Your balance is 1,000,000' };
+  const call = startTool('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  await answer('allow');
+  await call;
+  tabs.get(100)!.url = 'https://bank.example/account';
+  assert.deepEqual(await result('session-a', 'tabs_list'), [{ id: 100, title: '', url: 'https://bank.example/account', hidden: "bank.example is blocked by the user's rules" }]);
 });
