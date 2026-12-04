@@ -442,14 +442,35 @@ async function chain(place: Place): Promise<{ frameId: number; parentId: number;
 
 async function click(place: Place): Promise<void> {
   type Point = { x: number; y: number };
-  let at = await one(inFrame(place, place.frameId), (n: number) => (globalThis as any).__webHands.point(n) as Point | { error: string }, [place.ref]);
-  for (const step of await chain(place)) {
-    at = await one(inFrame(place, step.parentId), (child: string, point: Point) => (globalThis as any).__webHands.framePoint(child, point) as Point | { error: string }, [step.token, at]);
+  const steps = await chain(place);
+  /** Where the element is on the tab right now: its point in its own frame, carried out through each frame around it. */
+  const locate = async (): Promise<Point> => {
+    let point = await one(inFrame(place, place.frameId), (n: number) => (globalThis as any).__webHands.point(n) as Point | { error: string }, [place.ref]);
+    for (const step of steps) {
+      point = await one(inFrame(place, step.parentId), (child: string, inner: Point) => (globalThis as any).__webHands.framePoint(child, inner) as Point | { error: string }, [step.token, point]);
+    }
+    return point;
+  };
+  // Bringing the element into view scrolls the page, and a scroll that starts inside a frame from
+  // another site reaches the pages around it a moment later: a point measured in between is
+  // already wrong when it is used. So the pointer is moved to the point first, and the button is
+  // pressed only once the page itself reports the pointer over the element.
+  for (let tries = 0; ; tries++) {
+    const at = await locate();
+    await send(place.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y });
+    let over = false;
+    for (let checks = 0; checks < 4 && !over; checks++) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      over = await one(inFrame(place, place.frameId), (n: number) => (globalThis as any).__webHands.hovered(n) as boolean, [place.ref]);
+    }
+    if (over) {
+      const mouse = { x: at.x, y: at.y, button: 'left', clickCount: 1 };
+      await send(place.tabId, 'Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed' });
+      await send(place.tabId, 'Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased' });
+      return;
+    }
+    if (tries >= 8) throw new Error('The pointer could not be brought over that element (the page keeps moving, or something is in the way), so it was not clicked. Take a new snapshot.');
   }
-  const mouse = { x: at.x, y: at.y, button: 'left', clickCount: 1 };
-  await send(place.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y });
-  await send(place.tabId, 'Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed' });
-  await send(place.tabId, 'Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased' });
 }
 
 async function hasFocus(place: Place): Promise<boolean> {

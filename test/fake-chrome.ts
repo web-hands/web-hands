@@ -67,12 +67,15 @@ export function loadExtension(local: Record<string, unknown> = {}) {
     focusAfterMs: 0,
     /** How long the page takes to answer where an element is, and where a click on it leads (a link). */
     slowMs: 0,
+    /** How many more times the element's place is reported 500 lower than it ends up: a scroll still in flight. */
+    stillScrolling: 0,
     clickLeadsTo: undefined as string | undefined,
     /** What else a click does: asks for a file (from which frame), opens a dialog, opens a tab. */
     clickAsksForFile: undefined as string | undefined,
     clickOpensDialog: undefined as { type: string; message: string } | undefined,
     clickOpensTab: undefined as number | undefined,
   };
+  let measuredWhileMoving = false;
   const onDebugEvent = event();
   const onTabCreated = event();
   /** A command that never answers because a dialog froze the page; answering the dialog releases it. */
@@ -207,10 +210,15 @@ export function loadExtension(local: Record<string, unknown> = {}) {
         if (source.includes('.label(')) return each((frame) => ({ text: `button "in ${frame.url}"` }));
         if (source.includes('.point(')) {
           await new Promise((resolve) => setTimeout(resolve, page.slowMs));
-          return each(() => page.point);
+          const moving = page.stillScrolling > 0 && 'y' in page.point;
+          if (moving) page.stillScrolling--;
+          measuredWhileMoving = moving;
+          return each(() => (moving ? { x: (page.point as { x: number }).x, y: (page.point as { y: number }).y + 500 } : page.point));
         }
         // Each frame sits 100 to the right of and 200 below its parent's corner.
         if (source.includes('.framePoint(')) return each(() => (page.frameCovered ? { error: 'The frame holding that element is covered or scrolled out of view.' } : { x: injection.args[1].x + 100, y: injection.args[1].y + 200 }));
+        // The pointer is over the element only if it was sent to where the element really ended up.
+        if (source.includes('.hovered(')) return each(() => !measuredWhileMoving);
         if (source.includes('.focused(') || source.includes('.frameFocused(')) return each(() => page.focused);
         if (source.includes('.select(')) return each(() => (injection.args[1] === 'no such option' ? { error: 'No such option.' } : { text: injection.args[1] }));
         if (source.includes('__webHandsText')) return each((frame) => ({ title: 'Fake page', url: frame.reports ?? frame.url, text: `text of ${frame.url}`, total: 9 }));

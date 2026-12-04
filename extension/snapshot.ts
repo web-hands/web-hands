@@ -22,6 +22,7 @@ type Api = {
   label(ref: number): { text: string } | Failed;
   point(ref: number): Point | Failed;
   framePoint(child: string, at: Point): Point | Failed;
+  hovered(ref: number): boolean;
   focused(ref: number): boolean;
   frameFocused(child: string): boolean;
   select(ref: number, option: string): { text: string } | Failed;
@@ -249,7 +250,10 @@ function install(): Api {
       const el = find(ref);
       if (!el) return GONE;
       if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return { error: 'That element is disabled.' };
-      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      // Scrolled only if it is not already fully in view: every scroll moves the page under the
+      // point being worked out, and a scroll asked for inside a frame reaches the pages around it late.
+      const box = el.getBoundingClientRect();
+      if (box.top < 0 || box.left < 0 || box.bottom > innerHeight || box.right > innerWidth) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       // The first box, not the bounding box: a link that wraps over two lines has a bounding box whose centre may be empty.
       const rect = [...el.getClientRects()].find((box) => box.width > 0 && box.height > 0);
       if (!rect) return { error: 'That element has no visible area to click.' };
@@ -266,14 +270,28 @@ function install(): Api {
     framePoint(child, at) {
       const frame = frameWith(child);
       if (!frame) return { error: 'The frame holding that element could not be located. Take a new snapshot.' };
-      const rect = frame.getBoundingClientRect();
       const style = getComputedStyle(frame);
-      const point = {
-        x: rect.left + frame.clientLeft + parseFloat(style.paddingLeft) + at.x,
-        y: rect.top + frame.clientTop + parseFloat(style.paddingTop) + at.y,
+      const locate = () => {
+        const rect = frame.getBoundingClientRect();
+        return { x: rect.left + frame.clientLeft + parseFloat(style.paddingLeft) + at.x, y: rect.top + frame.clientTop + parseFloat(style.paddingTop) + at.y };
       };
+      let point = locate();
+      if (point.x < 0 || point.y < 0 || point.x > innerWidth || point.y > innerHeight) {
+        frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        point = locate();
+      }
       if (document.elementFromPoint(point.x, point.y) !== frame) return { error: 'The frame holding that element is covered or scrolled out of view. Take a new snapshot.' };
       return point;
+    },
+
+    // Whether the mouse pointer is over the element right now, as the browser itself sees it. Asked
+    // after the pointer has been moved and before the button is pressed: it is the one check that
+    // covers everything between the tab's corner and the element, in every frame at once.
+    hovered(ref) {
+      const el = find(ref);
+      if (!el) return false;
+      const labels = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement ? [...(el.labels ?? [])] : [];
+      return el.matches(':hover') || labels.some((label) => label.matches(':hover'));
     },
 
     // Typed text goes wherever the focus is, so the focus is checked before anything is typed.

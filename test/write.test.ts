@@ -133,6 +133,27 @@ test('an element inside a frame needs writing allowed on the frame\'s site and o
   assert.match(await refusal('session-a', 'page_click', { tab: 101, ref: 'f5e1' }), /pay\.example is read-only/);
 });
 
+test('the button is pressed only once the pointer is really over the element', async () => {
+  const { page, commands, startTool, result, refusal, answer } = await open({});
+  const call = startTool('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  await answer('allow');
+  await call;
+  commands.length = 0;
+
+  // Bringing the element into view is still scrolling the page: the first measurements are of a place it is leaving.
+  page.stillScrolling = 3;
+  await result('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  const sent = inputs(commands).map((c) => `${c.params.type} ${c.params.x},${c.params.y}`);
+  assert.deepEqual(sent.slice(-3), ['mouseMoved 10,20', 'mousePressed 10,20', 'mouseReleased 10,20'], 'pressed at the place the element came to rest');
+  assert.deepEqual(sent.slice(0, -3), ['mouseMoved 10,520', 'mouseMoved 10,520', 'mouseMoved 10,520'], 'before that the pointer was only moved, never pressed');
+
+  // It never comes to rest: the button is never pressed.
+  commands.length = 0;
+  page.stillScrolling = Infinity;
+  assert.match(await refusal('session-a', 'page_click', { tab: 100, ref: 'e1' }), /pointer could not be brought over that element/);
+  assert.deepEqual(inputs(commands).filter((c) => c.params.type !== 'mouseMoved'), []);
+});
+
 test('a click is not sent when something else would receive it', async () => {
   const { page, frames, commands, startTool, refusal, answer } = await open({ 'chat.example': 'write' });
   frames.set(100, [{ frameId: 2, parentFrameId: 0, url: 'https://chat.example/box' }]);

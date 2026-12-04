@@ -223,6 +223,15 @@ Waiting for your answers. A window closes by itself after 90 seconds.
 
   has(text(await mcp.tool('tab_navigate', { tab, url: `${originB}/write.html` })), 'web-hands 쓰기 연습', 'the writing practice page opens');
   const see = async (all = true) => text(await mcp.tool('page_snapshot', { tab, all }));
+  /** The page shows this, now or within a few seconds: some of what it writes down comes after reading a file. */
+  const shows = async (needle: string, label: string) => {
+    let out = await see();
+    for (let i = 0; i < 20 && !out.includes(needle); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      out = await see();
+    }
+    has(out, needle, label);
+  };
   const refOf = (out: string, pattern: string) => new RegExp(`${pattern}[^\\n]*\\[((?:f\\d+)?e\\d+)\\]`).exec(out)?.[1];
   let page = await see();
 
@@ -297,13 +306,13 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   const sampleEcho = `upload-sample.txt (${statSync(sample).size}바이트) 내용: web-hands upload sample`;
   const uploaded = await mcp.tool('page_upload', { tab, ref: refOf(page, 'file input "첨부"'), path: sample });
   check(uploaded.isError !== true && text(uploaded).includes('upload-sample.txt'), 'page_upload into a file field, after your confirmation', text(uploaded));
-  has(await see(), `첨부: ${sampleEcho}`, 'the page received the file, with its content');
+  await shows(`첨부: ${sampleEcho}`, 'the page received the file, with its content');
   const plain = await mcp.tool('page_click', { tab, ref: refOf(page, 'button "사진 올리기"') });
   has(text(plain), 'That element asks for a file. Nothing was chosen.', 'a plain click on an upload button says it wants a file (and no system file window opens)');
   has(await see(), '사진 없음', 'and chooses nothing');
   const viaButton = await mcp.tool('page_upload', { tab, ref: refOf(page, 'button "사진 올리기"'), path: sample });
   check(viaButton.isError !== true, 'page_upload through a button that opens a hidden file field', text(viaButton));
-  has(await see(), `사진: ${sampleEcho}`, 'the hidden field received the file');
+  await shows(`사진: ${sampleEcho}`, 'the hidden field received the file');
   const noFile = await mcp.tool('page_upload', { tab, ref: refOf(page, 'button "사진 올리기"'), path: join(repo, 'no-such-file.txt') });
   check(noFile.isError === true && text(noFile).includes('There is no file at that path'), 'a file that does not exist is an error, with no window', text(noFile));
   const notAField = await mcp.tool('tab_open', { url: `${originA}/write.html` });
