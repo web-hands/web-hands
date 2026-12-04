@@ -4,7 +4,11 @@ import { mergeFrames, parseRef, type FrameResult } from '../shared/frames.js';
 import { HOST_NAME, isRecord, type ExtReply, type FrameSnapshot, type PageSnapshot, type PageText, type RulesPush, type Scroll, type Status, type TabInfo } from '../shared/protocol.js';
 import { hostOf } from '../shared/rules.js';
 import { checkUrl } from '../shared/url.js';
-import { levelOf, onRulesPush, permit, readable, rulesSettled, rulesStatus, setNotifier } from './permits.js';
+import { onUserStop, send } from './debugger.js';
+import { forgetWriteAllowances, levelOf, onRulesPush, permit, permitWrite, readable, rulesSettled, rulesStatus, setNotifier } from './permits.js';
+
+// "Cancel" on Chrome's debugging bar is the user saying stop: nothing may be written anywhere until they allow it again.
+onUserStop(() => void forgetWriteAllowances('the user cancelled debugging'));
 
 // ---- Connection to the native host -------------------------------------------------------------
 
@@ -117,7 +121,7 @@ async function loaded(tabId: number): Promise<chrome.tabs.Tab> {
  * before the navigation does: asking for the tab's status right afterwards would still show the
  * old page as "complete". Returns whether anything happened at all.
  */
-async function navigated(tabId: number, start: () => Promise<unknown>): Promise<boolean> {
+async function navigated(tabId: number, start: () => Promise<unknown>, quietMs = 1000): Promise<boolean> {
   const before = (await chrome.tabs.get(tabId)).url;
   let loading = false;
   let finish = () => {};
@@ -128,11 +132,14 @@ async function navigated(tabId: number, start: () => Promise<unknown>): Promise<
     if (change.status === 'complete' && loading) finish();
   };
   chrome.tabs.onUpdated.addListener(listener);
-  // A move within the same document (a #fragment, or a single-page app's own history) loads nothing.
-  const quiet = setTimeout(() => !loading && finish(), 1000);
+  let quiet: ReturnType<typeof setTimeout> | undefined;
   const limit = setTimeout(finish, 15_000);
   try {
     await start();
+    // A move within the same document (a #fragment, or a single-page app's own history) loads
+    // nothing. The wait for a load to begin is counted from when `start` has finished, however
+    // long it took: a click is several steps, and counting from before it would give up too soon.
+    quiet = setTimeout(() => !loading && finish(), quietMs);
     await done;
   } finally {
     chrome.tabs.onUpdated.removeListener(listener);
@@ -193,7 +200,16 @@ async function run<T, A extends unknown[]>(target: Target, func: (...args: A) =>
   return results.filter((frame) => frame.result !== null && frame.result !== undefined).map((frame) => ({ frameId: frame.frameId, result: frame.result as T }));
 }
 
-type Frames = { documents: Map<number, string>; skipped: Set<string> };
+type Frames = {
+  /** Frames the rules allow, by frame id, each with the id of the exact document it holds now. */
+  documents: Map<number, string>;
+  /** Sites whose frames were left out. */
+  skipped: Set<string>;
+  /** How many frames were left out for any reason, including frames that are not web pages. */
+  unread: number;
+  parents: Map<number, number>;
+  urls: Map<number, string>;
+};
 
 /**
  * The frames of a tab the rules allow reading, each pinned to the exact document it holds now: a
@@ -227,7 +243,13 @@ async function readableFrames(tabId: number): Promise<Frames> {
   const documents = new Map<number, string>();
   for (const frame of all) if (frame.documentId && (await allowed(frame.frameId))) documents.set(frame.frameId, frame.documentId);
   if (!documents.has(0)) throw new Error('This tab is not showing a page the rules allow reading.');
-  return { documents, skipped };
+  return {
+    documents,
+    skipped,
+    unread: all.length - documents.size,
+    parents: new Map(all.map((frame) => [frame.frameId, frame.parentFrameId])),
+    urls: new Map(all.map((frame) => [frame.frameId, frame.url])),
+  };
 }
 
 /** Drops answers from frames that turn out to be on a site the rules do not allow: a last check on what each frame says its own address is. */
@@ -300,6 +322,163 @@ async function scroll(tabId: number, args: Record<string, unknown>): Promise<Scr
   if (!frame) throw new Error('That frame is no longer on the page. Take a new snapshot.');
   if ('error' in frame.result) throw new Error(frame.result.error);
   return frame.result;
+}
+
+// ---- Writing: clicking and typing ----------------------------------------------------------------
+//
+// A click is a real mouse event at a pixel, and typed text goes to whatever has the focus. Neither
+// is addressed to an element, so before either is sent the element's place is worked out through
+// every frame around it, and each frame is asked whether that place (or the focus) is really its.
+
+type Place = {
+  tabId: number;
+  frameId: number;
+  ref: number;
+  frames: Frames;
+  /** What the confirmation window says about the element. */
+  label: string;
+};
+
+const inFrame = (place: { tabId: number; frames: Frames }, frameId: number): Target => ({ tabId: place.tabId, documentIds: [place.frames.documents.get(frameId)!] });
+
+/** Runs `func` in one document and returns its answer; an `{ error }` answer is thrown. */
+async function one<T, A extends unknown[]>(target: Target, func: (...args: A) => T | { error: string }, args: A): Promise<T> {
+  const [frame] = await run(target, func, args);
+  if (!frame) throw new Error('The page changed. Take a new snapshot.');
+  const result = frame.result;
+  if (typeof result === 'object' && result !== null && 'error' in result) throw new Error((result as { error: string }).error);
+  return result as T;
+}
+
+/**
+ * The gate for everything that changes a page. The tab must be this session's; the rules must
+ * allow writing on the page's site and, when the element is inside a frame, on that frame's site
+ * as well; and on a `write` site the user is asked. Nothing has been sent to the page when this
+ * returns or throws.
+ */
+async function mayWrite(session: string, tab: unknown, refText: unknown, verb: string): Promise<Place> {
+  const tabId = await ownPage(session, tab);
+  const parsed = parseRef(refText);
+  if (!parsed) throw new Error('ref must look like e12 or f3e12, as shown in a snapshot');
+  const frames = await readableFrames(tabId);
+  if (!frames.documents.has(parsed.frameId)) throw new Error('That frame is no longer on the page, or the rules do not allow it. Take a new snapshot.');
+  const here = { tabId, frames };
+  await chrome.scripting.executeScript({ target: inFrame(here, parsed.frameId), files: ['snapshot.js'] });
+  const { text: label } = await one(inFrame(here, parsed.frameId), (n: number) => (globalThis as any).__webHands.label(n) as { text: string } | { error: string }, [parsed.ref]);
+
+  // A blank frame has no site of its own: it counts as the nearest frame above it that has one.
+  let owner = parsed.frameId;
+  while (owner !== 0 && hostOf(frames.urls.get(owner)) === undefined) owner = frames.parents.get(owner) ?? 0;
+  await permitWrite([frames.urls.get(0), frames.urls.get(owner)], `${verb}: ${label}`);
+
+  // The user may have taken a while to answer. The page must still be the one that was checked.
+  const now = await readableFrames(tabId);
+  for (const [frameId, documentId] of frames.documents) {
+    if (frameId === 0 || frameId === parsed.frameId) if (now.documents.get(frameId) !== documentId) throw new Error('The page changed while waiting. Take a new snapshot.');
+  }
+  return { tabId, frameId: parsed.frameId, ref: parsed.ref, frames, label };
+}
+
+/** The frames from the element's own up to the top, each with the token its parent knows it by. */
+async function chain(place: Place): Promise<{ frameId: number; parentId: number; token: string }[]> {
+  const steps: { frameId: number; parentId: number; token: string }[] = [];
+  for (let frameId = place.frameId; frameId !== 0; ) {
+    const parentId = place.frames.parents.get(frameId) ?? 0;
+    if (!place.frames.documents.has(parentId)) throw new Error('The frame holding that element could not be located. Take a new snapshot.');
+    await chrome.scripting.executeScript({ target: inFrame(place, parentId), files: ['snapshot.js'] });
+    await run(inFrame(place, frameId), () => (globalThis as any).__webHands.announce() as void, []);
+    const token = await one(inFrame(place, frameId), () => (globalThis as any).__webHands.token() as string, []);
+    steps.push({ frameId, parentId, token });
+    frameId = parentId;
+  }
+  return steps;
+}
+
+async function click(place: Place): Promise<void> {
+  type Point = { x: number; y: number };
+  let at = await one(inFrame(place, place.frameId), (n: number) => (globalThis as any).__webHands.point(n) as Point | { error: string }, [place.ref]);
+  for (const step of await chain(place)) {
+    at = await one(inFrame(place, step.parentId), (child: string, point: Point) => (globalThis as any).__webHands.framePoint(child, point) as Point | { error: string }, [step.token, at]);
+  }
+  const mouse = { x: at.x, y: at.y, button: 'left', clickCount: 1 };
+  await send(place.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y });
+  await send(place.tabId, 'Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed' });
+  await send(place.tabId, 'Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased' });
+}
+
+async function hasFocus(place: Place): Promise<boolean> {
+  if (!(await one(inFrame(place, place.frameId), (n: number) => (globalThis as any).__webHands.focused(n) as boolean, [place.ref]))) return false;
+  for (const step of await chain(place)) {
+    if (!(await one(inFrame(place, step.parentId), (child: string) => (globalThis as any).__webHands.frameFocused(child) as boolean, [step.token]))) return false;
+  }
+  return true;
+}
+
+// The keys page_type can press. Each is what Chrome needs to treat it as that key.
+const KEYS: Record<string, { code: string; keyCode: number; text?: string }> = {
+  Enter: { code: 'Enter', keyCode: 13, text: '\r' },
+  Tab: { code: 'Tab', keyCode: 9 },
+  Escape: { code: 'Escape', keyCode: 27 },
+  Backspace: { code: 'Backspace', keyCode: 8 },
+  Delete: { code: 'Delete', keyCode: 46 },
+  ArrowUp: { code: 'ArrowUp', keyCode: 38 },
+  ArrowDown: { code: 'ArrowDown', keyCode: 40 },
+  ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
+  ArrowRight: { code: 'ArrowRight', keyCode: 39 },
+  Home: { code: 'Home', keyCode: 36 },
+  End: { code: 'End', keyCode: 35 },
+  PageUp: { code: 'PageUp', keyCode: 33 },
+  PageDown: { code: 'PageDown', keyCode: 34 },
+};
+
+async function press(tabId: number, key: string, commands: string[] = []): Promise<void> {
+  const known = KEYS[key];
+  if (!known) throw new Error(`key must be one of: ${Object.keys(KEYS).join(', ')}`);
+  const event = { key, code: known.code, windowsVirtualKeyCode: known.keyCode, nativeVirtualKeyCode: known.keyCode };
+  await send(tabId, 'Input.dispatchKeyEvent', { ...event, type: known.text === undefined ? 'rawKeyDown' : 'keyDown', ...(known.text === undefined ? {} : { text: known.text }), commands });
+  await send(tabId, 'Input.dispatchKeyEvent', { ...event, type: 'keyUp' });
+}
+
+async function type(place: Place, args: Record<string, unknown>): Promise<void> {
+  const text = typeof args.text === 'string' ? args.text : undefined;
+  const key = typeof args.key === 'string' ? args.key : undefined;
+  if (key !== undefined && !KEYS[key]) throw new Error(`key must be one of: ${Object.keys(KEYS).join(', ')}`);
+  if (text !== undefined && text.length > 20_000) throw new Error('text is too long (20,000 characters at most per call)');
+
+  // The focus is put on the element with a click, as a person would, and then checked.
+  if (!(await hasFocus(place))) {
+    await click(place);
+    if (!(await hasFocus(place))) throw new Error('Could not put the cursor in that element, so nothing was typed. Take a new snapshot.');
+  }
+  if (args.clear === true) {
+    // Select everything in the field; what is typed next replaces it.
+    await send(place.tabId, 'Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, commands: ['selectAll'] });
+    await send(place.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65 });
+    if (!text) await press(place.tabId, 'Backspace');
+  }
+  if (text) await send(place.tabId, 'Input.insertText', { text });
+  if (key !== undefined) {
+    if (!(await hasFocus(place))) throw new Error('The cursor left that element, so the key was not pressed. Take a new snapshot.');
+    await press(place.tabId, key);
+  }
+}
+
+async function screenshot(tabId: number): Promise<{ image: string; mimeType: string; url: string }> {
+  // A picture shows every frame, including ones the rules do not allow reading.
+  const check = async () => {
+    const { skipped, unread } = await readableFrames(tabId);
+    if (unread > 0) {
+      throw new Error(`A screenshot would show frames that may not be read${skipped.size ? ` (from ${[...skipped].join(', ')})` : ''}. Use page_snapshot instead.`);
+    }
+    return (await chrome.tabs.get(tabId)).url ?? '';
+  };
+  const url = await check();
+  const shot = send<{ data: string }>(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 });
+  const late = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Chrome did not produce a screenshot in time. The tab may need to be visible; use page_snapshot instead.')), 10_000));
+  const { data } = await Promise.race([shot, late]);
+  // The same checks again: the picture is of whatever the tab showed when it was taken.
+  if ((await check()) !== url) throw new Error('The page changed while the screenshot was taken. Try again.');
+  return { image: data, mimeType: 'image/jpeg', url };
 }
 
 // ---- Tools -------------------------------------------------------------------------------------
@@ -391,6 +570,28 @@ async function handle(request: Record<string, unknown>): Promise<unknown> {
       return ownPage(session, args.tab).then((tabId) => twice(() => text(tabId, args.all === true)));
     case 'page_scroll':
       return scroll(await ownPage(session, args.tab), args);
+    case 'page_screenshot':
+      return screenshot(await ownPage(session, args.tab));
+    case 'page_click': {
+      const place = await mayWrite(session, args.tab, args.ref, 'Click');
+      // A click may load another page. Wherever the tab ends up is judged like any other arrival.
+      await navigated(place.tabId, () => click(place), 500);
+      return arrived(place.tabId);
+    }
+    case 'page_type': {
+      if (args.select !== undefined) {
+        if (typeof args.select !== 'string') throw new Error('select must be the text of an option');
+        const place = await mayWrite(session, args.tab, args.ref, `Choose ${JSON.stringify(args.select)} in`);
+        const chosen = await one(inFrame(place, place.frameId), (n: number, option: string) => (globalThis as any).__webHands.select(n, option) as { text: string } | { error: string }, [place.ref, args.select]);
+        return { ...(await arrived(place.tabId)), chosen: chosen.text };
+      }
+      if (typeof args.text !== 'string' && typeof args.key !== 'string' && args.clear !== true) throw new Error('Give text, key, clear or select');
+      const what = [typeof args.text === 'string' ? `Type ${args.text.length} characters` : '', args.clear === true ? 'clear' : '', typeof args.key === 'string' ? `press ${args.key}` : ''].filter(Boolean).join(', ');
+      const place = await mayWrite(session, args.tab, args.ref, `${what} in`);
+      if (typeof args.key === 'string') await navigated(place.tabId, () => type(place, args), 500);
+      else await type(place, args);
+      return arrived(place.tabId);
+    }
     default:
       throw new Error(`Unknown tool: ${tool}`);
   }

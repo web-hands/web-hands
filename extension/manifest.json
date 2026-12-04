@@ -18,7 +18,8 @@
     "storage",
     "alarms",
     "scripting",
-    "webNavigation"
+    "webNavigation",
+    "debugger"
   ],
   "host_permissions": [
     "http://*/*",

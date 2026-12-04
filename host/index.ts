@@ -8,7 +8,7 @@ import { frame, unframer } from '../shared/native.js';
 import { errorLogPath, logDir, rulesPath, socketPath } from '../shared/paths.js';
 import { isRecord, MAX_MESSAGE_BYTES, type ExtRequest, type Reply, type RulesPush } from '../shared/protocol.js';
 
-type Pending = { socket: net.Socket; id: number; session: string; tool: string; url?: string; started: number };
+type Pending = { socket: net.Socket; id: number; session: string; tool: string; detail: Record<string, unknown>; started: number };
 
 const pending = new Map<number, Pending>();
 let nextId = 0;
@@ -84,6 +84,15 @@ function saveRule(site: unknown, level: unknown): void {
   pushRules();
 }
 
+/** What the activity log keeps of a call's arguments. Typed text is never kept, only its length. */
+function detail(args: Record<string, unknown>): Record<string, unknown> {
+  const kept: Record<string, unknown> = {};
+  for (const name of ['url', 'ref', 'key', 'to']) if (typeof args[name] === 'string') kept[name] = (args[name] as string).slice(0, 2000);
+  if (typeof args.text === 'string') kept.chars = args.text.length;
+  if (args.select !== undefined) kept.select = true;
+  return kept;
+}
+
 function reply(socket: net.Socket, message: Reply): void {
   if (!socket.destroyed) socket.write(JSON.stringify(message) + '\n');
 }
@@ -96,7 +105,7 @@ function finish(hostId: number, outcome: { ok: true; result: unknown } | { ok: f
   log({
     session: call.session,
     tool: call.tool,
-    ...(call.url === undefined ? {} : { url: call.url }),
+    ...call.detail,
     ok: outcome.ok,
     ...(outcome.ok ? {} : { error: outcome.error }),
     ms: Date.now() - call.started,
@@ -133,15 +142,7 @@ function onClient(socket: net.Socket): void {
           continue;
         }
         const hostId = ++nextId;
-        const url = message.args.url;
-        pending.set(hostId, {
-          socket,
-          id: message.id,
-          session,
-          tool: message.tool,
-          ...(typeof url === 'string' ? { url } : {}),
-          started: Date.now(),
-        });
+        pending.set(hostId, { socket, id: message.id, session, tool: message.tool, detail: detail(message.args), started: Date.now() });
         pushRules(); // the extension must judge this call by the rules as they are now
         const request: ExtRequest = { id: hostId, session, tool: message.tool, args: message.args };
         const framed = frame(request);

@@ -29,7 +29,7 @@ function fakeExtension() {
   };
 }
 
-const text = (result: { content: { text: string }[] }) => result.content.map((part) => part.text).join('\n');
+const text = (result: { content: { text?: string }[] }) => result.content.map((part) => part.text ?? '').join('\n');
 
 test('two sessions open tabs through the host and each sees only its own', { timeout: 20_000 }, async (t) => {
   const dir = tempDir();

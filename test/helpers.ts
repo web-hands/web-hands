@@ -30,7 +30,7 @@ export async function until(condition: () => boolean, what: string): Promise<voi
 const run = (script: string, dir: string): ChildProcess =>
   spawn(process.execPath, [built(script)], { env: { ...process.env, WEB_HANDS_DIR: dir }, stdio: ['pipe', 'pipe', 'inherit'] });
 
-export type ToolResult = { content: { type: string; text: string }[]; isError?: boolean };
+export type ToolResult = { content: { type: string; text?: string; data?: string; mimeType?: string }[]; isError?: boolean };
 
 /** Starts the MCP server and completes the handshake. */
 export async function startServer(dir: string) {

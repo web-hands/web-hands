@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <title>web-hands 쓰기 연습</title>
+  <style>
+    body { font-family: sans-serif; margin: 16px; }
+    iframe { width: 360px; height: 150px; border: 1px solid #999; }
+    .spacer { height: 2500px; }
+    #covered-wrap { position: relative; width: 220px; height: 40px; }
+    #cover { position: absolute; inset: 0; background: rgba(200, 0, 0, 0.3); }
+    #editor { border: 1px solid #999; min-height: 40px; padding: 4px; }
+    pre { background: #eee; padding: 6px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>쓰기 연습</h1>
+
+  <button type="button" id="press">누르기</button>
+  <p id="press-count">눌린 횟수: 0</p>
+
+  <form id="form">
+    <label>제목 <input type="text" id="title" name="title"></label>
+    <button type="submit">제출</button>
+  </form>
+  <p id="title-echo">입력된 제목: (없음)</p>
+  <p id="submitted">제출 안 됨</p>
+
+  <label>본문 <textarea id="body" rows="2"></textarea></label>
+  <p id="body-echo">입력된 본문: (없음)</p>
+
+  <div id="editor" contenteditable="true" title="편집기"></div>
+  <p id="editor-echo">편집기 내용: (없음)</p>
+
+  <label><input type="checkbox" id="agree"> 동의</label>
+  <p id="agree-echo">동의 안 함</p>
+
+  <label>크기 <select id="size"><option>작게</option><option>보통</option><option>크게</option></select></label>
+  <p id="size-echo">고른 크기: 작게</p>
+
+  <div id="covered-wrap"><button type="button" id="covered">가려진 버튼</button><div id="cover"></div></div>
+
+  <p><a href="article.html">글로 가는 링크</a></p>
+
+  <iframe title="쓰기 되는 프레임" src="{{FRAME}}/frame-write.html?nested"></iframe>
+  <iframe title="읽기만 되는 프레임" src="{{OTHER}}/frame-write.html"></iframe>
+
+  <pre id="log">EVENT-LOG</pre>
+
+  <div class="spacer"></div>
+  <button type="button" id="low">아래쪽 누르기</button>
+  <p id="low-count">아래쪽 눌린 횟수: 0</p>
+
+  <script>
+    // Everything a real user's input would cause is written into the page, so a snapshot can check it.
+    const $ = (id) => document.getElementById(id);
+    const log = (event, what) => {
+      $('log').textContent += `\n${what} trusted=${event.isTrusted} focus=${document.hasFocus()} at=${Math.round(event.clientX ?? -1)},${Math.round(event.clientY ?? -1)}`;
+    };
+    let presses = 0, low = 0;
+    $('press').addEventListener('click', (e) => { $('press-count').textContent = `눌린 횟수: ${++presses}`; log(e, 'click #press'); });
+    $('low').addEventListener('click', (e) => { $('low-count').textContent = `아래쪽 눌린 횟수: ${++low}`; log(e, 'click #low'); });
+    $('covered').addEventListener('click', (e) => log(e, 'click #covered MUST-NOT-HAPPEN'));
+    $('cover').addEventListener('click', (e) => log(e, 'click #cover MUST-NOT-HAPPEN'));
+    $('title').addEventListener('input', (e) => { $('title-echo').textContent = `입력된 제목: ${e.target.value}`; log(e, 'input #title'); });
+    $('body').addEventListener('input', (e) => { $('body-echo').textContent = `입력된 본문: ${e.target.value}`; });
+    $('editor').addEventListener('input', (e) => { $('editor-echo').textContent = `편집기 내용: ${e.target.textContent}`; });
+    $('agree').addEventListener('change', (e) => { $('agree-echo').textContent = e.target.checked ? '동의함' : '동의 안 함'; });
+    $('size').addEventListener('change', (e) => { $('size-echo').textContent = `고른 크기: ${e.target.value}`; });
+    $('form').addEventListener('submit', (e) => { e.preventDefault(); $('submitted').textContent = `제출됨: ${$('title').value}`; log(e, 'submit #form'); });
+  </script>
+</body>
+</html>

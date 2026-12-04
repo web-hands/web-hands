@@ -5,7 +5,7 @@
 // The first run needs you: Chrome asks about three local addresses, and the script tells you which
 // button to press for each. Your answers are saved in rules.json like any others, so later runs
 // ask nothing. It never edits rules.json itself.
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -22,7 +22,7 @@ function serve(other: () => string): Promise<Server> {
     if (name === 'to-blocked') return void response.writeHead(302, { location: `${blocked}/secret.html` }).end();
     if (!/^[\w-]+\.html$/.test(name)) return void response.writeHead(404).end();
     try {
-      const html = readFileSync(join(repo, 'test', 'pages', name), 'utf8').replaceAll('{{OTHER}}', other()).replaceAll('{{BLOCKED}}', blocked).replace('{{PARAGRAPHS}}', paragraphs);
+      const html = readFileSync(join(repo, 'test', 'pages', name), 'utf8').replaceAll('{{OTHER}}', other()).replaceAll('{{BLOCKED}}', blocked).replaceAll('{{FRAME}}', frameSite).replace('{{PARAGRAPHS}}', paragraphs);
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html);
     } catch {
       response.writeHead(404).end();
@@ -39,7 +39,7 @@ function check(ok: boolean, label: string, detail = ''): void {
     if (detail) console.log(detail.split('\n').map((line) => `    ${line}`).join('\n'));
   }
 }
-const text = (result: ToolResult) => result.content.map((part) => part.text).join('\n');
+const text = (result: ToolResult) => result.content.map((part) => part.text ?? '').join('\n');
 const has = (out: string, needle: string | RegExp, label: string) => check(typeof needle === 'string' ? out.includes(needle) : needle.test(out), label, out);
 const lacks = (out: string, needle: string, label: string) => check(!out.includes(needle), label, out);
 
@@ -50,6 +50,8 @@ const originA = `http://127.0.0.1:${(a.address() as AddressInfo).port}`;
 const originB = `http://localhost:${(b.address() as AddressInfo).port}`;
 // A third name for the first server. Chrome resolves every *.localhost name to this machine.
 const blocked = `http://blocked.localhost:${(a.address() as AddressInfo).port}`;
+// And a fourth, for a frame from another site where writing is allowed.
+const frameSite = `http://frame.localhost:${(a.address() as AddressInfo).port}`;
 
 const mcp = await startServer(dir);
 const tabs: number[] = [];
@@ -59,8 +61,14 @@ try {
 If Chrome opens a question window, answer it like this (each is asked once, then remembered):
 
   127.0.0.1           →  읽기만 허용 / Allow reading
-  localhost           →  읽기만 허용 / Allow reading
+  localhost           →  읽기+쓰기 허용 / Allow reading and writing
   blocked.localhost   →  차단 / Block
+  frame.localhost     →  읽기+쓰기 허용 / Allow reading and writing
+
+Later, when the script starts clicking, a different window asks whether the agent may act on
+localhost and on frame.localhost. Answer both with:
+
+  15분간 허용 / Allow for 15 minutes
 
 Waiting for your answers. A window closes by itself after 90 seconds.
 `);
@@ -73,6 +81,7 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   };
   await mcp.tool('tab_close', { tab: await openOrStop(`${originA}/leaf.html`) }).then(() => tabs.pop());
   await mcp.tool('tab_close', { tab: await openOrStop(`${originB}/leaf.html`) }).then(() => tabs.pop());
+  await mcp.tool('tab_close', { tab: await openOrStop(`${frameSite}/leaf.html`) }).then(() => tabs.pop());
   const refused = await mcp.tool('tab_open', { url: `${blocked}/secret.html` });
   check(refused.isError === true && /blocked/i.test(text(refused)), 'a site answered with "block" cannot be opened', text(refused));
   lacks(text(refused), 'SECRET-TITLE', 'and its title is not given away');
@@ -200,6 +209,95 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   check(file.isError === true && text(file).includes('only http and https'), 'tab_navigate refuses file:', text(file));
   const foreign = await mcp.tool('page_snapshot', { tab: tab + 1 });
   check(foreign.isError === true && text(foreign).includes("not one of this session's tabs"), 'a tab this session did not open is refused', text(foreign));
+
+  // ---- Writing. The practice page writes down what each real input did, and a snapshot reads it back.
+  console.log('\nwriting: refusals first');
+  const readOnly = await mcp.tool('page_click', { tab, ref: sendRef(text(await mcp.tool('page_snapshot', { tab }))) });
+  check(readOnly.isError === true && text(readOnly).includes("127.0.0.1 is read-only under the user's rules"), 'a click on a read-only site is refused', text(readOnly));
+
+  has(text(await mcp.tool('tab_navigate', { tab, url: `${originB}/write.html` })), 'web-hands 쓰기 연습', 'the writing practice page opens');
+  const see = async (all = true) => text(await mcp.tool('page_snapshot', { tab, all }));
+  const refOf = (out: string, pattern: string) => new RegExp(`${pattern}[^\\n]*\\[((?:f\\d+)?e\\d+)\\]`).exec(out)?.[1];
+  let page = await see();
+
+  console.log('\nwriting: click (answer the window with "15분간 허용")');
+  const pressed = await mcp.tool('page_click', { tab, ref: refOf(page, 'button "누르기"') });
+  check(pressed.isError !== true, 'page_click on a write site, after your confirmation', text(pressed));
+  page = await see();
+  has(page, '눌린 횟수: 1', 'the button received exactly one click');
+  has(page, /click #press trusted=true focus=true at=\d+,\d+/, 'it was a real (trusted) click, and the background page counts as focused');
+  await mcp.tool('page_click', { tab, ref: refOf(page, 'button "누르기"') });
+  has(await see(), '눌린 횟수: 2', 'a second click needs no second confirmation');
+
+  console.log('\nwriting: typing');
+  const titleRef = refOf(page, 'textbox "제목"');
+  await mcp.tool('page_type', { tab, ref: titleRef, text: '안녕 web-hands' });
+  has(await see(), '입력된 제목: 안녕 web-hands', 'Korean and Latin text arrives in the field');
+  await mcp.tool('page_type', { tab, ref: titleRef, text: ' 더하기' });
+  has(await see(), '입력된 제목: 안녕 web-hands 더하기', 'typing again adds at the cursor');
+  await mcp.tool('page_type', { tab, ref: titleRef, text: '새 제목', clear: true });
+  has(await see(), '입력된 제목: 새 제목', 'clear replaces what was there');
+  await mcp.tool('page_type', { tab, ref: titleRef, key: 'Enter' });
+  page = await see();
+  has(page, '제출됨: 새 제목', 'Enter submits the form');
+  has(page, /input #title trusted=true/, 'the input events are real (trusted)');
+  await mcp.tool('page_type', { tab, ref: refOf(page, 'textbox "본문"'), text: '첫 줄' });
+  await mcp.tool('page_type', { tab, ref: refOf(page, 'textbox "편집기"'), text: '편집기에 쓴 글' });
+  page = await see();
+  has(page, '입력된 본문: 첫 줄', 'textarea');
+  has(page, '편집기 내용: 편집기에 쓴 글', 'contenteditable editor');
+
+  console.log('\nwriting: checkbox, dropdown');
+  await mcp.tool('page_click', { tab, ref: refOf(page, 'checkbox "동의"') });
+  has(await see(), '동의함', 'a checkbox is ticked by clicking it');
+  const chose = await mcp.tool('page_type', { tab, ref: refOf(page, 'combobox "크기"'), select: '크게' });
+  has(text(chose), 'Chose "크게"', 'page_type select reports the option chosen');
+  has(await see(), '고른 크기: 크게', 'and the page saw the change');
+  const noOption = await mcp.tool('page_type', { tab, ref: refOf(page, 'combobox "크기"'), select: '없는 값' });
+  check(noOption.isError === true && text(noOption).includes('"작게", "보통", "크게"'), 'an option that does not exist is an error that lists the options', text(noOption));
+
+  console.log('\nwriting: where the click lands');
+  const covered = await mcp.tool('page_click', { tab, ref: refOf(page, 'button "가려진 버튼"') });
+  check(covered.isError === true && text(covered).includes('Something else is in front'), 'a covered button is not clicked', text(covered));
+  await mcp.tool('page_click', { tab, ref: refOf(page, 'button "아래쪽 누르기"') });
+  page = await see();
+  has(page, '아래쪽 눌린 횟수: 1', 'a button far down the page is scrolled to and clicked');
+  lacks(page, 'MUST-NOT-HAPPEN', 'nothing else on the page was clicked by mistake');
+
+  console.log('\nwriting: frames (answer the window for frame.localhost with "15분간 허용")');
+  const frameButtons = [...page.matchAll(/button "프레임 안 누르기" \[(f\d+e\d+)\]/g)].map((match) => match[1]!);
+  check(frameButtons.length === 3, 'three frames each show their button', page);
+  const outer = await mcp.tool('page_click', { tab, ref: frameButtons[0] });
+  check(outer.isError !== true, 'a click inside a frame from another site that allows writing', text(outer));
+  const inner = await mcp.tool('page_click', { tab, ref: frameButtons[1] });
+  check(inner.isError !== true, 'a click inside a frame nested in that frame', text(inner));
+  const readOnlyFrame = await mcp.tool('page_click', { tab, ref: frameButtons[2] });
+  check(readOnlyFrame.isError === true && text(readOnlyFrame).includes('127.0.0.1 is read-only'), 'a click inside a frame from a read-only site is refused', text(readOnlyFrame));
+  const frameInput = refOf(page, 'textbox "프레임 안 입력"');
+  await mcp.tool('page_type', { tab, ref: frameInput, text: '프레임에 쓴 글' });
+  page = await see();
+  check((page.match(/프레임 안 눌린 횟수: 1 trusted=true/g) ?? []).length === 2, 'each of the two frames received exactly one real click', page);
+  has(page, '프레임 안 눌린 횟수: 0', 'the read-only frame received none');
+  has(page, '프레임 안 입력값: 프레임에 쓴 글', 'text typed into a field inside a frame arrives there');
+  has(page, '눌린 횟수: 2', 'and the clicks in frames did not land on the page around them');
+
+  console.log('\nscreenshot');
+  const shot = await mcp.tool('page_screenshot', { tab });
+  const image = shot.content.find((part) => part.type === 'image');
+  check(shot.isError !== true && (image?.data?.length ?? 0) > 2000, 'page_screenshot returns a picture of a background tab', text(shot));
+  has(text(shot), 'untrusted page content', 'with a note that the picture is untrusted');
+  if (image?.data) {
+    const file = join(repo, 'dist', 'e2e-screenshot.jpg');
+    writeFileSync(file, Buffer.from(image.data, 'base64'));
+    console.log(`  saved to ${file}`);
+  }
+
+  console.log('\nwriting: a click that leaves the page');
+  const followed = await mcp.tool('page_click', { tab, ref: refOf(page, 'link "글로 가는 링크"') });
+  has(text(followed), '긴 글 - 연습용 신문', 'clicking a link reports the tab at the new page');
+  await mcp.tool('tab_navigate', { tab, url: `${originA}/index.html` });
+  const blockedShot = await mcp.tool('page_screenshot', { tab });
+  check(blockedShot.isError === true && text(blockedShot).includes('blocked.localhost'), 'a screenshot is refused on a page that embeds a blocked site', text(blockedShot));
 
   console.log('\nclosing');
   has(text(await mcp.tool('tab_close', { tab })), `Closed tab ${tab}.`, 'tab_close');

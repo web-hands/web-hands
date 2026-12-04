@@ -43,6 +43,18 @@ if (!prompt) {
     '고른 답은 rules.json에 저장됩니다. 창을 닫으면 이번 요청만 거부하고 저장하지 않습니다.',
     'Your choice is saved in rules.json. Closing this window refuses this one request and saves nothing.',
   );
+} else if (prompt.kind === 'write') {
+  byId('title').textContent = t('AI 에이전트가 이 사이트에서 조작하려고 합니다', 'The AI agent wants to act on this site');
+  byId('body').append(element('div', prompt.host, 'box big'), element('div', prompt.action, 'box'));
+  byId('buttons').append(
+    button(t('거부', 'Refuse'), 'deny'),
+    button(t('이번만 허용', 'Allow this once'), 'once'),
+    button(t('15분간 허용', 'Allow for 15 minutes'), 'allow'),
+  );
+  byId('note').textContent = t(
+    '시킨 일이 아니라면 거부하세요. 15분간 허용을 누르면 이 사이트에서는 그동안 다시 묻지 않습니다.',
+    'Refuse this unless it is what you asked for. "Allow for 15 minutes" stops the questions for this site for that long.',
+  );
 } else {
   byId('title').textContent = t('rules.json이 바뀌어 권한이 늘어납니다', 'rules.json changed and would give more permission');
   const list = element('div', '', 'box');

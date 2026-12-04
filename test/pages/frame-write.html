@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><title>frame</title><style>iframe { width: 300px; height: 60px; }</style></head>
+<body style="margin: 12px 30px">
+  <button type="button" id="b">프레임 안 누르기</button>
+  <input type="text" id="t" aria-label="프레임 안 입력">
+  <p id="count">프레임 안 눌린 횟수: 0</p>
+  <p id="echo">프레임 안 입력값: (없음)</p>
+  <script>
+    let n = 0;
+    document.getElementById('b').addEventListener('click', (e) => {
+      document.getElementById('count').textContent = `프레임 안 눌린 횟수: ${++n} trusted=${e.isTrusted}`;
+    });
+    document.getElementById('t').addEventListener('input', (e) => {
+      document.getElementById('echo').textContent = `프레임 안 입력값: ${e.target.value}`;
+    });
+    if (location.search.includes('nested')) {
+      const inner = document.createElement('iframe');
+      inner.title = '프레임 안의 프레임';
+      inner.src = location.origin + '/frame-write.html';
+      document.body.append(inner);
+    }
+  </script>
+</body>
+</html>

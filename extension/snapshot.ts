@@ -12,7 +12,20 @@ type State = {
   children: WeakMap<Element, string>;
 };
 type Failed = { error: string };
-type Api = { announce(): void; snapshot(all: boolean): FrameSnapshot; scroll(to: string | number): Scroll | Failed; link(ref: number): { href: string } | Failed };
+type Point = { x: number; y: number };
+type Api = {
+  announce(): void;
+  snapshot(all: boolean): FrameSnapshot;
+  scroll(to: string | number): Scroll | Failed;
+  link(ref: number): { href: string } | Failed;
+  token(): string;
+  label(ref: number): { text: string } | Failed;
+  point(ref: number): Point | Failed;
+  framePoint(child: string, at: Point): Point | Failed;
+  focused(ref: number): boolean;
+  frameFocused(child: string): boolean;
+  select(ref: number, option: string): { text: string } | Failed;
+};
 
 const INTERACTIVE = [
   'a[href]', 'button', 'input:not([type="hidden"])', 'select', 'textarea', 'summary',
@@ -195,6 +208,15 @@ function install(): Api {
     return lines;
   }
 
+  const GONE: Failed = { error: 'That ref is not on the page (any more). Take a new snapshot.' };
+  const find = (ref: number): Element | undefined => {
+    const el = state_.elements.get(ref)?.deref();
+    return el?.isConnected ? el : undefined;
+  };
+  /** The iframe element holding the child frame that announced this token. */
+  const frameWith = (child: string): HTMLIFrameElement | undefined =>
+    [...document.querySelectorAll('iframe,frame')].find((frame) => state_.children.get(frame) === child) as HTMLIFrameElement | undefined;
+
   const scrollState = (): Scroll => ({
     y: Math.round(scrollY),
     height: document.documentElement.scrollHeight,
@@ -211,6 +233,73 @@ function install(): Api {
     snapshot(all) {
       return { token: state_.token, title: document.title, url: location.href, scroll: scrollState(), lines: build(all) };
     },
+    token: () => state_.token,
+
+    // ---- For writing. The click itself is not made here: it is a real input event sent by the
+    // extension's worker. These only say what an element is, where it is, and whether it has focus.
+
+    label(ref) {
+      const el = find(ref);
+      return el ? { text: `${role(el)} ${quote(name(el))}` } : GONE;
+    },
+
+    // The point to click, in this frame's own coordinates. The element is scrolled into view
+    // first, and the click is refused if something else would receive it there.
+    point(ref) {
+      const el = find(ref);
+      if (!el) return GONE;
+      if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return { error: 'That element is disabled.' };
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      // The first box, not the bounding box: a link that wraps over two lines has a bounding box whose centre may be empty.
+      const rect = [...el.getClientRects()].find((box) => box.width > 0 && box.height > 0);
+      if (!rect) return { error: 'That element has no visible area to click.' };
+      const at = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      const hit = document.elementFromPoint(at.x, at.y);
+      if (!hit || !(el.contains(hit) || (hit instanceof HTMLLabelElement && hit.control === el))) {
+        return { error: `Something else is in front of that element${hit ? ` (${role(hit)} ${quote(name(hit))})` : ''}. Take a new snapshot.` };
+      }
+      return at;
+    },
+
+    // Turns a point inside a child frame into a point in this frame, and checks that the child's
+    // iframe is really what is drawn there: a click goes to whatever document is under the pixel.
+    framePoint(child, at) {
+      const frame = frameWith(child);
+      if (!frame) return { error: 'The frame holding that element could not be located. Take a new snapshot.' };
+      const rect = frame.getBoundingClientRect();
+      const style = getComputedStyle(frame);
+      const point = {
+        x: rect.left + frame.clientLeft + parseFloat(style.paddingLeft) + at.x,
+        y: rect.top + frame.clientTop + parseFloat(style.paddingTop) + at.y,
+      };
+      if (document.elementFromPoint(point.x, point.y) !== frame) return { error: 'The frame holding that element is covered or scrolled out of view. Take a new snapshot.' };
+      return point;
+    },
+
+    // Typed text goes wherever the focus is, so the focus is checked before anything is typed.
+    focused(ref) {
+      const el = find(ref);
+      const active = document.activeElement;
+      return el !== undefined && active !== null && (active === el || el.contains(active));
+    },
+    frameFocused: (child) => document.activeElement === frameWith(child),
+
+    // A <select> opens a menu drawn by the system, which input events cannot reach. Its value is
+    // set directly and the page is told with the same events a user's choice would fire.
+    select(ref, option) {
+      const el = find(ref);
+      if (!el) return GONE;
+      if (!(el instanceof HTMLSelectElement)) return { error: 'That element is not a dropdown.' };
+      if (el.disabled) return { error: 'That element is disabled.' };
+      const wanted = [...el.options].find((o) => squash(o.textContent, 200) === option.trim() || o.value === option);
+      if (!wanted) return { error: `No such option. The options are: ${[...el.options].map((o) => quote(squash(o.textContent, 60))).join(', ')}` };
+      if (wanted.disabled) return { error: 'That option is disabled.' };
+      el.value = wanted.value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return { text: squash(wanted.textContent, 200) };
+    },
+
     // Where a link leads, so the agent can follow it by navigating. Nothing is clicked and none of
     // the page's own scripts run.
     link(ref) {

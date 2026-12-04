@@ -30,6 +30,8 @@ export function loadExtension(local: Record<string, unknown> = {}) {
   const tabs = new Map<number, Tab>();
   const frames = new Map<number, FakeFrame[]>();
   const redirects = new Map<string, string>();
+  /** A tab whose page was replaced by a new document at the same address gets an entry here. */
+  const reloads = new Map<number, string>();
   const windows = new Map<number, string>();
   const session: Record<string, unknown> = {};
   const injections: any[] = [];
@@ -38,11 +40,26 @@ export function loadExtension(local: Record<string, unknown> = {}) {
   const onMessage = event();
   const onWindowRemoved = event();
   let accessLevel: unknown;
+  /** Debugger commands sent, in order, and which tabs are attached. */
+  const commands: { tabId: number; method: string; params: any }[] = [];
+  const debugging = new Set<number>();
+  const onDetach = event();
+  /** How the page answers the content script's questions about an element. Tests change these. */
+  const page = {
+    point: { x: 10, y: 20 } as { x: number; y: number } | { error: string },
+    frameCovered: false,
+    /** Whether the element has the focus now, and whether a click gives it the focus. */
+    focused: false,
+    clickFocuses: true,
+    /** How long the page takes to answer where an element is, and where a click on it leads (a link). */
+    slowMs: 0,
+    clickLeadsTo: undefined as string | undefined,
+  };
   let nextTabId = 100;
   let nextWindowId = 1;
 
   const framesOf = (tabId: number) =>
-    [{ frameId: 0, parentFrameId: -1, url: tabs.get(tabId)!.url } as FakeFrame, ...(frames.get(tabId) ?? [])].map((frame) => ({ ...frame, documentId: `doc-${tabId}-${frame.frameId}` }));
+    [{ frameId: 0, parentFrameId: -1, url: tabs.get(tabId)!.url } as FakeFrame, ...(frames.get(tabId) ?? [])].map((frame) => ({ ...frame, documentId: `doc-${tabId}-${frame.frameId}${reloads.get(tabId) ?? ''}` }));
 
   /** A tab loading a page: Chrome reports "loading", then "complete". A redirect lands somewhere else. */
   const load = (id: number, url: string) => {
@@ -107,6 +124,21 @@ export function loadExtension(local: Record<string, unknown> = {}) {
       onRemoved: event(),
     },
     tabGroups: { update: async () => {} },
+    debugger: {
+      attach: async ({ tabId }: { tabId: number }) => void debugging.add(tabId),
+      detach: async ({ tabId }: { tabId: number }) => {
+        if (debugging.delete(tabId)) onDetach.fire({ tabId }, 'canceled_by_extension');
+      },
+      sendCommand: async ({ tabId }: { tabId: number }, method: string, params: any) => {
+        if (!debugging.has(tabId)) throw new Error('Debugger is not attached to the tab');
+        commands.push({ tabId, method, params: structuredClone(params) });
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased' && page.clickFocuses) page.focused = true;
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased' && page.clickLeadsTo) setTimeout(() => load(tabId, page.clickLeadsTo!), 50);
+        return method === 'Page.captureScreenshot' ? { data: 'RkFLRS1KUEVH' } : {};
+      },
+      onDetach,
+      onEvent: event(),
+    },
     webNavigation: { getAllFrames: async ({ tabId }: { tabId: number }) => framesOf(tabId) },
     scripting: {
       // Stands in for the content scripts: each document that was targeted answers.
@@ -130,6 +162,16 @@ export function loadExtension(local: Record<string, unknown> = {}) {
           return each(() => (href === undefined ? { error: 'not a link' } : { href }));
         }
         if (source.includes('.scroll(')) return each(() => scroll);
+        if (source.includes('.token(')) return each((frame) => `t${frame.frameId}`);
+        if (source.includes('.label(')) return each((frame) => ({ text: `button "in ${frame.url}"` }));
+        if (source.includes('.point(')) {
+          await new Promise((resolve) => setTimeout(resolve, page.slowMs));
+          return each(() => page.point);
+        }
+        // Each frame sits 100 to the right of and 200 below its parent's corner.
+        if (source.includes('.framePoint(')) return each(() => (page.frameCovered ? { error: 'The frame holding that element is covered or scrolled out of view.' } : { x: injection.args[1].x + 100, y: injection.args[1].y + 200 }));
+        if (source.includes('.focused(') || source.includes('.frameFocused(')) return each(() => page.focused);
+        if (source.includes('.select(')) return each(() => (injection.args[1] === 'no such option' ? { error: 'No such option.' } : { text: injection.args[1] }));
         if (source.includes('__webHandsText')) return each((frame) => ({ title: 'Fake page', url: frame.reports ?? frame.url, text: `text of ${frame.url}`, total: 9 }));
         return each((frame) => ({ token: `t${frame.frameId}`, title: 'Fake page', url: frame.reports ?? frame.url, scroll, lines: [{ depth: 0, text: `button "in ${frame.url}"`, ref: 1 }] }));
       },
@@ -211,5 +253,11 @@ export function loadExtension(local: Record<string, unknown> = {}) {
     chrome, port, tabs, frames, redirects, windows, connections, injections, navigations, onUpdated, onMessage, local, links,
     startTool, result, refusal, pushRules, withRules, question, answer, closeWindow, saved, events,
     accessLevel: () => accessLevel,
+    commands, debugging, page, session, reloads,
+    /** The user presses "Cancel" on Chrome's debugging bar. */
+    cancelDebugging: (tabId: number) => {
+      debugging.delete(tabId);
+      onDetach.fire({ tabId }, 'canceled_by_user');
+    },
   };
 }

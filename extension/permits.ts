@@ -143,11 +143,53 @@ export async function permit(url: unknown): Promise<void> {
   throw new Error(`The user did not allow ${host}: the question in Chrome was closed or not answered. Do not try again unless the user asks you to.`);
 }
 
+// ---- Writing --------------------------------------------------------------------------------------
+
+/** How long "allow for 15 minutes" lasts. */
+const WRITE_FOR_MS = 15 * 60_000;
+
+// Kept in session storage: gone when the browser closes, and never readable from a page.
+async function writeUntil(): Promise<Record<string, number>> {
+  const stored = (await chrome.storage.session.get('writeUntil')).writeUntil;
+  return typeof stored === 'object' && stored !== null ? (stored as Record<string, number>) : {};
+}
+
+/** Every "allow for 15 minutes" is withdrawn: the next write on any site asks again. */
+export async function forgetWriteAllowances(why: string): Promise<void> {
+  await chrome.storage.session.set({ writeUntil: {} });
+  notify({ event: { event: 'write-allowances-cleared', why } });
+}
+
+/**
+ * Resolves if the agent may change something on the sites of these URLs (the page's own, and the
+ * frame's if the element is inside one), and throws with the reason if not. Every site must be
+ * at `write` or `auto`. On a `write` site the user is asked, unless they allowed that site for a
+ * while; nothing carries over to another site, and the level is looked up again on every call.
+ */
+export async function permitWrite(urls: unknown[], action: string): Promise<void> {
+  const hosts = new Set<string>();
+  for (const url of urls) {
+    const { host, level } = await levelOf(url);
+    if (!received || host === undefined) throw new Error('Blocked: not a page the rules allow.');
+    if (level === 'auto') continue;
+    if (level !== 'write') throw new Error(`${host} is read-only under the user's rules: clicking, typing and uploading are not allowed there. Do not look for another way to do it.`);
+    hosts.add(host);
+  }
+  for (const host of hosts) {
+    if (((await writeUntil())[host] ?? 0) > Date.now()) continue;
+    const answer = await ask({ kind: 'write', host, action: action.slice(0, 300) });
+    notify({ event: { event: 'write-question', site: host, answer: answer ?? 'no answer' } });
+    if (answer === 'allow') await chrome.storage.session.set({ writeUntil: { ...(await writeUntil()), [host]: Date.now() + WRITE_FOR_MS } });
+    else if (answer === 'deny') throw new Error(`The user refused this action on ${host}. Do not try again unless the user asks you to.`);
+    else if (answer !== 'once') throw new Error(`The user did not allow this action on ${host}: the question in Chrome was closed or not answered. Do not try again unless the user asks you to.`);
+  }
+}
+
 // ---- Confirmation windows ------------------------------------------------------------------------
 
-export type Prompt = { kind: 'site'; host: string; url: string } | { kind: 'rules'; changes: Raise[] };
+export type Prompt = { kind: 'site'; host: string; url: string } | { kind: 'rules'; changes: Raise[] } | { kind: 'write'; host: string; action: string };
 
-const ANSWERS: Record<Prompt['kind'], string[]> = { site: ['block', 'read', 'write'], rules: ['approve', 'reject'] };
+const ANSWERS: Record<Prompt['kind'], string[]> = { site: ['block', 'read', 'write'], rules: ['approve', 'reject'], write: ['deny', 'once', 'allow'] };
 const open = new Map<string, { prompt: Prompt; done(answer: string | undefined): void }>();
 
 /** Opens a window with the question and resolves with the button pressed, or undefined if the window was closed or time ran out. */
