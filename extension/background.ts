@@ -422,10 +422,19 @@ async function scroll(tabId: number, args: Record<string, unknown>): Promise<Scr
   const [frame] = await run(where.target, (to: string | number) => (globalThis as any).__webHands.scroll(to) as Scroll | { error: string }, [where.ref]);
   if (!frame) throw new Error('That frame is no longer on the page. Take a new snapshot.');
   if ('error' in frame.result) throw new Error(frame.result.error);
-  // Give what the scroll set off a moment to arrive, then report where the page is: it may have grown.
-  await new Promise((resolve) => setTimeout(resolve, 600));
-  const [after] = await run({ tabId, documentIds: [(await readableFrames(tabId)).documents.get(0)!] }, () => (globalThis as any).__webHands.position() as Scroll, []);
-  return after?.result ?? frame.result;
+  // What the scroll set off (the next batch of a feed) arrives over the network. Wait until the
+  // page has grown, or two seconds, and report where the page is then.
+  const top: Target = { tabId, documentIds: [(await readableFrames(tabId)).documents.get(0)!] };
+  let now = frame.result;
+  for (let checks = 0; checks < 7; checks++) {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const [again] = await run(top, () => (globalThis as any).__webHands.position() as Scroll, []);
+    if (!again) break;
+    const grew = again.result.height > now.height;
+    now = again.result;
+    if (grew || (checks >= 1 && now.y + now.viewport < now.height - 50)) break; // grown, or nowhere near the end anyway
+  }
+  return now;
 }
 
 // ---- Writing: clicking and typing ----------------------------------------------------------------

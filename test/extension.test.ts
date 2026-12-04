@@ -121,12 +121,13 @@ test('page tools read only http(s) pages, pinned to the documents checked, in th
   await refusal('session-a', 'page_scroll', { tab: 100, ref: 'e3); alert(1' });
   await refusal('session-a', 'page_scroll', { tab: 100, ref: 'f9e1' });
 
+  // A snapshot is three steps, the text two, and a scroll starts with the script and one call (then it watches the page's size for a while).
   assert.deepEqual(
-    injections.map((injection) => injection.files?.[0] ?? 'call'),
-    ['snapshot.js', 'call', 'call', 'text.js', 'call', 'snapshot.js', 'call', 'call'],
+    injections.map((injection) => injection.files?.[0] ?? 'call').slice(0, 7),
+    ['snapshot.js', 'call', 'call', 'text.js', 'call', 'snapshot.js', 'call'],
   );
   assert.deepEqual(structuredClone(injections[0].target), { tabId: 100, documentIds: ['doc-100-0', 'doc-100-8'] });
-  assert.deepEqual(structuredClone(injections.at(-2).target), { tabId: 100, documentIds: ['doc-100-8'] }, 'a ref in a child frame is handled in that frame');
+  assert.deepEqual(structuredClone(injections[6].target), { tabId: 100, documentIds: ['doc-100-8'] }, 'a ref in a child frame is handled in that frame');
   for (const injection of injections) {
     assert.equal(injection.world, undefined, "scripts must not run in the page's own world");
     assert.equal(injection.target.allFrames, undefined, 'scripts go to named documents, never to "all frames"');
