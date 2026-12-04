@@ -133,7 +133,9 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   has(visible, /checkbox "☑ 품절제외" checked \[e\d+\]/, 'a styled checkbox whose real input is hidden is listed through its label, with its state');
   has(visible, /checkbox "☐ 무료배송" \[e\d+\]/, 'and one whose input is merely invisible');
   has(visible, 'text "일반 글자"', 'ordinary text next to them is still read');
-  has(text(await mcp.tool('page_text', { tab, all: true })), '추천 3200', 'page_text with all=true reads shadow roots too');
+  const allText = text(await mcp.tool('page_text', { tab, all: true }));
+  has(allText, '추천 3200', 'page_text with all=true reads shadow roots too');
+  has(allText, '[좋아요] 2.7천 [싫어요]', 'and sets button labels off from the text around them');
   for (const hidden of ['HIDDEN-BY-DISPLAY', 'HIDDEN-BY-VISIBILITY', 'HIDDEN-BY-ARIA', 'SCRIPT-TEXT']) lacks(visible, hidden, `${hidden} is not read`);
   lacks(visible, 'text "이름"', 'a label is not repeated next to its field');
   lacks(visible, 'OFFSCREEN-TEXT', 'text below the window is not in the visible part');

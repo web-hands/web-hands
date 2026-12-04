@@ -49,7 +49,12 @@ function toText(node: Node, out: string[], live = false, state: State = { depth:
         if (block && !state.fresh) out.push('\n');
         const heading = /^H([1-6])$/.exec(child.tagName);
         if (heading) out.push(`${'#'.repeat(Number(heading[1]))} `);
+        // On the live page a button's label is set off in brackets. Run together with the text
+        // around it, "Like 2.9k Dislike 503 comments" reads as if 503 were the dislikes.
+        const button = live && (child.tagName === 'BUTTON' || child.getAttribute('role') === 'button');
+        if (button) out.push(' [');
         toText(child, out, live, state);
+        if (button) out.push('] ');
         if (block) out.push('\n');
       }
     }
@@ -62,6 +67,10 @@ function tidy(text: string): string {
     .map((line) => (/^\s*- /.test(line) ? line.trimEnd() : line.trim())) // list items keep their indentation
     .filter((line) => !/^\s*-$/.test(line)) // an item with no text of its own, only a nested list
     .join('\n')
+    .replace(/\[\s+/g, '[')
+    .replace(/\s+\]/g, ']')
+    .replace(/ \[\]/g, '') // a button with no words (an icon)
+    .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .replace(/^(\s*- .*)\n\n(?=\s*- )/gm, '$1\n') // keep list items on consecutive lines
     .trim();
