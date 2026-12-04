@@ -29,9 +29,9 @@ npm run doctor   # checks every link between Claude Code and the extension
 
 `npm run setup` writes to two places outside this folder: `~/.web-hands/` (the host, its launcher and the activity log) and Chrome's `NativeMessagingHosts` folder (one file that tells Chrome where the host is). It does not load the extension or change your Claude Code configuration; it prints how to do both.
 
-So far the agent can open, navigate and close its own tabs and read the pages in them (outline, text, search, scroll), on the sites your rules allow. It cannot click or type yet.
+The agent can open, navigate and close its own tabs, read the pages in them (outline, text, search, scroll, screenshot), and, where you allow writing, click, type, choose from dropdowns, upload files and answer dialogs. It never touches tabs you opened yourself.
 
-`npm run e2e` checks all of this in your real Chrome against the practice pages in `test/pages`, served from localhost. It opens background tabs and closes them. The first run asks you about three local addresses and tells you what to answer.
+`npm run e2e` checks all of this in your real Chrome against the practice pages in `test/pages`, served from localhost. It opens background tabs and closes them. It needs you at the keyboard: Chrome asks about a few local addresses, about writing, and about uploading a small sample file, and the script tells you what to answer each time.
 
 ## Site rules
 
@@ -53,13 +53,25 @@ So far the agent can open, navigate and close its own tabs and read the pages in
 | `block` | Nothing. The site is not opened and its pages and frames are not read. |
 | `ask` | Not decided. Chrome asks you the first time, and your answer is saved here. |
 | `read` | Open and read. |
-| `write`, `auto` | Reserved for clicking and typing, which do not exist yet. |
+| `write` | Also click, type and upload. Before the first action Chrome asks you: refuse, allow once, or allow for 15 minutes on that site. |
+| `auto` | The same without asking. This level cannot be chosen in a window: you have to write it into the file yourself, and approve the change. |
 
 - `*.example.org` covers every subdomain of example.org, but not example.org itself.
 - `default` applies to sites that are not listed. It can be `block`, `ask` or `read`.
 - The agent can edit this file, and you can ask it to. A change that gives more permission anywhere does nothing until you approve it in a window Chrome opens. The window appears the next time the agent uses a web-hands tool, not at the moment the file is saved. A change that takes permission away applies immediately.
 - A file that is not valid is ignored whole, and the rules that were in force stay. `npm run doctor` says what is wrong with it.
 - Only `http` and `https` pages can ever be used. Local files, `chrome://` pages and the Chrome Web Store are blocked whatever the rules say.
+
+## Writing
+
+- **You confirm.** On a `write` site the window names the site and the action ("Click: button \"Send\"", "Type 12 characters in: textbox \"Title\""). What is typed is not shown, only how much. "Allow for 15 minutes" covers that one site; it ends when the browser closes, when the rule is lowered, or when you press Cancel on Chrome's debugging bar.
+- **Uploads are asked about every time**, on every site and at every level, with the file's real path shown (symbolic links followed) and a warning for hidden files. That path is the file that is sent.
+- **Frames.** To act on an element inside a frame, writing must be allowed on the frame's site and on the site of the page around it.
+- **Real input.** Clicks and keys are sent as real input events through Chrome's debugger, which is why Chrome shows a "started debugging this browser" bar while the agent writes. It goes away about 20 seconds after the last action. web-hands sends the debugger a short fixed list of commands (mouse, keys, text, screenshot, set a file, answer a dialog) and none that run script in a page.
+- **A click goes to whatever is at that spot.** If another element covers the target, the click is refused. Text is typed only after the cursor is confirmed to be in the field.
+- **Dialogs.** When a page opens an alert, confirm or prompt, the agent is told what it says and the page's other tools wait. Dismissing it needs no confirmation; accepting it counts as a write.
+- **Screenshots** are refused on pages that embed frames your rules do not allow reading, because the picture would show them.
+- Not supported: uploading into a file field inside a frame from another site; keyboard shortcuts with modifier keys; drag and drop.
 
 `block` stops the agent from opening and reading a site. It does not stop Chrome from connecting to it: a page on an allowed site can redirect to a blocked one or embed it, and Chrome will load it. web-hands then refuses to read it.
 
