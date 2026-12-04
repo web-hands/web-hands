@@ -414,8 +414,11 @@ async function mayWrite(session: string, tab: unknown, refText: unknown, verb: s
   let owner = parsed.frameId;
   while (owner !== 0 && hostOf(frames.urls.get(owner)) === undefined) owner = frames.parents.get(owner) ?? 0;
   const sites = [frames.urls.get(0), frames.urls.get(owner)];
+  // An upload starts with a click on the element. If that element is a file field, the click can
+  // only ask for a file. If it is anything else (a button said to open one), it is a click like any
+  // other and needs the same permission, before the question about the file.
+  if (uploadPath === undefined || !label.startsWith('file input ')) await permitWrite(sites, `${uploadPath === undefined ? verb : 'Click (to choose a file)'}: ${label}`);
   const file = uploadPath === undefined ? undefined : await permitUpload(sites, `${verb}: ${label}`, () => describeFile(uploadPath));
-  if (uploadPath === undefined) await permitWrite(sites, `${verb}: ${label}`);
 
   // The user may have taken a while to answer. The page must still be the one that was checked.
   const now = await readableFrames(tabId);

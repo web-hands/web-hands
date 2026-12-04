@@ -5,11 +5,12 @@
 // The first run needs you: Chrome asks about three local addresses, and the script tells you which
 // button to press for each. Your answers are saved in rules.json like any others, so later runs
 // ask nothing. It never edits rules.json itself.
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { dir } from '../shared/paths.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { dir, logDir } from '../shared/paths.js';
 import { startServer, type ToolResult } from '../test/helpers.js';
 import { repo } from './lib.js';
 
@@ -74,7 +75,8 @@ Two more windows ask about uploading test/pages/upload-sample.txt. Answer both w
 
   이 파일 올리기 허용 / Allow uploading this file
 
-Chrome shows a "started debugging this browser" bar while this runs. Do not press its Cancel.
+Chrome shows a "started debugging this browser" bar while this runs. Do not press its Cancel
+until the script asks you to, at the very end. The script pauses twice for 25 seconds on purpose.
 
 Waiting for your answers. A window closes by itself after 90 seconds.
 `);
@@ -329,6 +331,10 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   const stuck = await mcp.tool('page_snapshot', { tab });
   check(stuck.isError === true && text(stuck).includes('A dialog is open on this page and blocks it'), 'while it is open, the page cannot be read', text(stuck));
   has(text(await mcp.tool('tabs_list')), 'a confirm dialog is open and says: "정말 지울까요?"', 'tabs_list shows what the dialog says');
+  console.log('  (waiting 25 seconds with the dialog open)');
+  await sleep(25_000);
+  const stillStuck = await mcp.tool('page_snapshot', { tab });
+  check(stillStuck.isError === true && text(stillStuck).includes('A dialog is open on this page'), 'the dialog is still known after a long wait', text(stillStuck));
   has(text(await mcp.tool('page_click', { tab, dialog: 'dismiss' })), 'Dialog dismissed.', 'dismissing the dialog');
   has(await see(), '대화상자 답: 취소', 'the page got "Cancel"');
   await mcp.tool('page_click', { tab, ref: refOf(page, 'button "물어보는 버튼"') });
@@ -344,6 +350,13 @@ Waiting for your answers. A window closes by itself after 90 seconds.
     has(text(await mcp.tool('page_snapshot', { tab: newTab })), 'button "가장 안쪽 버튼"', 'the new tab belongs to this session and can be read');
     await mcp.tool('tab_close', { tab: newTab }).then(() => tabs.splice(tabs.indexOf(newTab), 1));
   }
+  page = await see();
+
+  console.log('\nafter a pause (waiting 25 seconds: the debugger lets go, and the bar goes away)');
+  await sleep(25_000);
+  const afterPause = await mcp.tool('page_click', { tab, ref: refOf(page, 'button "아래쪽 누르기"') });
+  check(afterPause.isError !== true, 'a click after the debugger has let go attaches again and works', text(afterPause));
+  has(await see(), '아래쪽 눌린 횟수: 2', 'and the button received it');
   page = await see();
 
   console.log('\nscreenshot');
@@ -363,6 +376,32 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   await mcp.tool('tab_navigate', { tab, url: `${originA}/index.html` });
   const blockedShot = await mcp.tool('page_screenshot', { tab });
   check(blockedShot.isError === true && text(blockedShot).includes('blocked.localhost'), 'a screenshot is refused on a page that embeds a blocked site', text(blockedShot));
+
+  console.log('\nstopping the agent');
+  await mcp.tool('tab_navigate', { tab, url: `${originB}/write.html` });
+  const stopPage = await see();
+  await mcp.tool('page_click', { tab, ref: refOf(stopPage, 'button "누르기"') });
+  const before = Date.now();
+  console.log('  NOW press "취소 / Cancel" on Chrome\'s "started debugging this browser" bar. Waiting up to 60 seconds; skipped if you do not.');
+  const cleared = async () => {
+    for (const file of existsSync(logDir) ? readdirSync(logDir).slice(-2) : []) {
+      for (const line of readFileSync(join(logDir, file), 'utf8').split('\n')) {
+        if (line.includes('"write-allowances-cleared"') && Date.parse(JSON.parse(line).ts) >= before) return true;
+      }
+    }
+    return false;
+  };
+  let stopped = false;
+  for (let i = 0; i < 120 && !(stopped = await cleared()); i++) await sleep(500);
+  if (!stopped) {
+    console.log('  (skipped: Cancel was not pressed)');
+  } else {
+    check(true, 'pressing Cancel on the debugging bar is recorded as the user stopping the agent');
+    console.log('  A window now asks about localhost again. Answer it with: 거부 / Refuse');
+    const afterStop = await mcp.tool('page_click', { tab, ref: refOf(stopPage, 'button "누르기"') });
+    check(afterStop.isError === true && text(afterStop).includes('The user refused this action'), 'after Cancel the "allow for 15 minutes" is gone: the next click asks again, and "refuse" stops it', text(afterStop));
+    has(await see(), '눌린 횟수: 1', 'and the button was not clicked');
+  }
 
   console.log('\nclosing');
   has(text(await mcp.tool('tab_close', { tab })), `Closed tab ${tab}.`, 'tab_close');

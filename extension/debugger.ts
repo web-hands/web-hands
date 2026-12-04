@@ -21,8 +21,26 @@ const IDLE_MS = 20_000;
 
 const attached = new Map<number, { ready: Promise<void>; timer: ReturnType<typeof setTimeout> }>();
 
+function forget(tabId: number): void {
+  const entry = attached.get(tabId);
+  if (entry) clearTimeout(entry.timer);
+  attached.delete(tabId);
+  dialogs.delete(tabId);
+  choosers.delete(tabId);
+}
+
 function attach(tabId: number): Promise<void> {
-  const idle = () => setTimeout(() => void chrome.debugger.detach({ tabId }).catch(() => {}), IDLE_MS);
+  const idle = (): ReturnType<typeof setTimeout> =>
+    setTimeout(() => {
+      const entry = attached.get(tabId);
+      if (!entry) return;
+      // A dialog freezes its page, and only the debugger can answer it: stay attached while one is open.
+      if (dialogs.has(tabId)) return void (entry.timer = idle());
+      // Forgotten here, not when Chrome reports the detach: the next command must attach again
+      // whether or not that report ever comes.
+      forget(tabId);
+      void chrome.debugger.detach({ tabId }).catch(() => {});
+    }, IDLE_MS);
   const existing = attached.get(tabId);
   if (existing) {
     clearTimeout(existing.timer);
@@ -45,7 +63,15 @@ function attach(tabId: number): Promise<void> {
 export async function send<T = unknown>(tabId: number, method: string, params: object = {}): Promise<T> {
   if (!ALLOWED.has(method)) throw new Error(`web-hands does not send the debugger command ${method}`);
   await attach(tabId);
-  return (await chrome.debugger.sendCommand({ tabId }, method, params)) as T;
+  try {
+    return (await chrome.debugger.sendCommand({ tabId }, method, params)) as T;
+  } catch (error) {
+    // Detached behind our back (Chrome does this when the tab's process is replaced, for one). Attach again, once.
+    if (!/not attached|detached/i.test(String(error))) throw error;
+    forget(tabId);
+    await attach(tabId);
+    return (await chrome.debugger.sendCommand({ tabId }, method, params)) as T;
+  }
 }
 
 // ---- What Chrome reports back --------------------------------------------------------------------
@@ -114,10 +140,6 @@ export function onUserStop(stopped: () => void): void {
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
-  const entry = attached.get(source.tabId);
-  if (entry) clearTimeout(entry.timer);
-  attached.delete(source.tabId);
-  dialogs.delete(source.tabId);
-  choosers.delete(source.tabId);
+  forget(source.tabId);
   if (reason === 'canceled_by_user') userStopped();
 });

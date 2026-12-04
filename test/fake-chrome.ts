@@ -55,12 +55,15 @@ export function loadExtension(local: Record<string, unknown> = {}) {
   /** Debugger commands sent, in order, and which tabs are attached. */
   const commands: { tabId: number; method: string; params: any }[] = [];
   const debugging = new Set<number>();
+  const attaches: number[] = [];
   const onDetach = event();
   /** How the page answers the content script's questions about an element. Tests change these. */
   const page = {
     point: { x: 10, y: 20 } as { x: number; y: number } | { error: string },
     frameCovered: false,
     /** Whether the element has the focus now, and whether a click gives it the focus. */
+    /** What kind of element the refs are. */
+    kind: 'button',
     focused: false,
     clickFocuses: true,
     /** How long after a click the focus arrives. In a frame from another site it is not at once. */
@@ -151,10 +154,12 @@ export function loadExtension(local: Record<string, unknown> = {}) {
     },
     tabGroups: { update: async () => {} },
     debugger: {
-      attach: async ({ tabId }: { tabId: number }) => void debugging.add(tabId),
-      detach: async ({ tabId }: { tabId: number }) => {
-        if (debugging.delete(tabId)) onDetach.fire({ tabId }, 'canceled_by_extension');
+      attach: async ({ tabId }: { tabId: number }) => {
+        attaches.push(tabId);
+        debugging.add(tabId);
       },
+      // Whether Chrome reports a detach the extension asked for is not something the worker may rely on: here it does not.
+      detach: async ({ tabId }: { tabId: number }) => void debugging.delete(tabId),
       sendCommand: async ({ tabId }: { tabId: number }, method: string, params: any) => {
         if (!debugging.has(tabId)) throw new Error('Debugger is not attached to the tab');
         commands.push({ tabId, method, params: structuredClone(params) });
@@ -207,7 +212,7 @@ export function loadExtension(local: Record<string, unknown> = {}) {
         }
         if (source.includes('.scroll(')) return each(() => scroll);
         if (source.includes('.token(')) return each((frame) => `t${frame.frameId}`);
-        if (source.includes('.label(')) return each((frame) => ({ text: `button "in ${frame.url}"` }));
+        if (source.includes('.label(')) return each((frame) => ({ text: `${page.kind} "in ${frame.url}"` }));
         if (source.includes('.point(')) {
           await new Promise((resolve) => setTimeout(resolve, page.slowMs));
           const moving = page.stillScrolling > 0 && 'y' in page.point;
@@ -240,7 +245,12 @@ export function loadExtension(local: Record<string, unknown> = {}) {
     chrome,
     URL, // web APIs: a bare vm context does not have them
     crypto,
-    setTimeout,
+    // The worker detaches the debugger after 20 idle seconds. Tests do not wait that long: that one delay is 1.5 seconds here.
+    setTimeout: (run: () => void, ms?: number) => {
+      if (ms !== 20_000) return setTimeout(run, ms);
+      // Not allowed to keep the test process alive: while a dialog stays open this timer renews itself for ever.
+      return setTimeout(run, 1500).unref();
+    },
     clearTimeout,
     history: { go() {} },
     navigator: { userAgent: 'Chrome/158.0.0.0 (test)' },
@@ -302,7 +312,7 @@ export function loadExtension(local: Record<string, unknown> = {}) {
     chrome, port, tabs, frames, redirects, windows, connections, injections, navigations, onUpdated, onMessage, local, links,
     startTool, result, refusal, pushRules, withRules, question, answer, closeWindow, saved, events,
     accessLevel: () => accessLevel,
-    commands, debugging, page, session, reloads, disk, onTabCreated, onDebugEvent, sent,
+    commands, debugging, attaches, page, session, reloads, disk, onTabCreated, onDebugEvent, sent,
     /** The user presses "Cancel" on Chrome's debugging bar. */
     cancelDebugging: (tabId: number) => {
       debugging.delete(tabId);

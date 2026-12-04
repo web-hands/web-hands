@@ -205,7 +205,7 @@ test('text is typed only where the cursor is known to be', async () => {
 
   // The element is clicked to take the focus, then the text goes in, then the key.
   await result('session-a', 'page_type', { tab: 100, ref: 'e1', text: '안녕하세요', key: 'Enter' });
-  assert.deepEqual(methods(commands), [
+  assert.deepEqual(methods(inputs(commands)), [
     'Input.dispatchMouseEvent:mouseMoved',
     'Input.dispatchMouseEvent:mousePressed',
     'Input.dispatchMouseEvent:mouseReleased',
@@ -213,8 +213,8 @@ test('text is typed only where the cursor is known to be', async () => {
     'Input.dispatchKeyEvent:keyDown',
     'Input.dispatchKeyEvent:keyUp',
   ]);
-  assert.deepEqual(commands[3]!.params, { text: '안녕하세요' });
-  assert.equal(commands[4]!.params.key, 'Enter');
+  assert.deepEqual(inputs(commands)[3]!.params, { text: '안녕하세요' });
+  assert.equal(inputs(commands)[4]!.params.key, 'Enter');
 
   // The focus arrives a moment after the click, as it does in a frame from another site: the text waits for it.
   commands.length = 0;
@@ -227,8 +227,8 @@ test('text is typed only where the cursor is known to be', async () => {
   // Already focused: no click. clear selects what is there so the text replaces it.
   commands.length = 0;
   await result('session-a', 'page_type', { tab: 100, ref: 'e1', text: 'new', clear: true });
-  assert.deepEqual(methods(commands), ['Input.dispatchKeyEvent:rawKeyDown', 'Input.dispatchKeyEvent:keyUp', 'Input.insertText']);
-  assert.deepEqual(commands[0]!.params.commands, ['selectAll']);
+  assert.deepEqual(methods(inputs(commands)), ['Input.dispatchKeyEvent:rawKeyDown', 'Input.dispatchKeyEvent:keyUp', 'Input.insertText']);
+  assert.deepEqual(inputs(commands)[0]!.params.commands, ['selectAll']);
 
   // The click does not give the element the focus (something stole it): nothing is typed.
   commands.length = 0;
@@ -341,12 +341,13 @@ test('the debugger is only ever sent the commands on the list', async () => {
 test('an upload is asked about every time, with the file\'s real path, whatever was allowed before', async () => {
   const { page, disk, commands, sent, session, startTool, result, refusal, question, answer, closeWindow, events } = await open({ 'bot.example': 'auto' });
   page.clickAsksForFile = 'top';
+  page.kind = 'file input';
   disk.set('/Users/me/link-to-key', { path: '/Users/me/.ssh/id_ed25519', size: 411 });
   session.writeUntil = { 'shop.example': Date.now() + 600_000 }; // "allow for 15 minutes" is in effect
   const sets = () => commands.filter((c) => c.method === 'DOM.setFileInputFiles');
 
   let call = startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' });
-  assert.deepEqual((await question()).prompt, { kind: 'upload', host: 'shop.example', action: 'Upload a file with: button "in https://shop.example/"', path: '/Users/me/photo.jpg', size: 204800, hidden: false });
+  assert.deepEqual((await question()).prompt, { kind: 'upload', host: 'shop.example', action: 'Upload a file with: file input "in https://shop.example/"', path: '/Users/me/photo.jpg', size: 204800, hidden: false });
   assert.deepEqual(inputs(commands), [], 'nothing is clicked while the question is open');
   await answer('allow');
   assert.equal((await call as { result: { uploaded: string } }).result.uploaded, '/Users/me/photo.jpg');
@@ -404,6 +405,7 @@ test('on a site where uploading is not allowed, the disk is not even looked at',
 
   // The file field asks from a different frame than the one the user approved: nothing is uploaded.
   const extension = await open({});
+  extension.page.kind = 'file input';
   extension.frames.set(100, [{ frameId: 4, parentFrameId: 0, url: 'https://shop.example/widget' }]);
   extension.page.clickAsksForFile = 'cdp-4';
   let call = extension.startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' });
@@ -416,6 +418,50 @@ test('on a site where uploading is not allowed, the disk is not even looked at',
   assert.match((await call as { error: string }).error, /did not ask for a file/);
   assert.deepEqual(extension.commands.filter((c) => c.method === 'DOM.setFileInputFiles'), []);
   void frames; void startTool; void answer;
+});
+
+test('uploading through a button is a click on that button first, and needs the permission a click needs', async () => {
+  const { page, commands, session, startTool, question, answer } = await open({});
+  page.clickAsksForFile = 'top';
+
+  // No allowance: the user is asked about the click, then about the file.
+  let call = startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' });
+  assert.deepEqual((await question()).prompt, { kind: 'write', host: 'shop.example', action: 'Click (to choose a file): button "in https://shop.example/"' });
+  await answer('deny');
+  assert.match((await call as { error: string }).error, /The user refused this action/);
+  assert.deepEqual(commands, [], 'the button was not clicked, and the user was not asked about the file');
+
+  // With the site allowed for a while, only the file is asked about.
+  session.writeUntil = { 'shop.example': Date.now() + 600_000 };
+  call = startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' });
+  assert.equal((await question()).prompt.kind, 'upload');
+  await answer('allow');
+  assert.equal((await call).ok, true);
+});
+
+test('the debugger lets go when idle and takes hold again when needed', async () => {
+  const { page, commands, debugging, attaches, startTool, result, refusal, answer } = await open({});
+  const call = startTool('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  await answer('allow');
+  await call;
+  assert.deepEqual(attaches, [100]);
+
+  await sleep(1800); // "20 seconds" without a command
+  assert.equal(debugging.size, 0, 'detached, so Chrome can take its debugging bar away');
+  await result('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  assert.deepEqual(attaches, [100, 100], 'the next action attaches again');
+  assert.deepEqual(commands.slice(-6, -3).map((c) => c.method), ['Emulation.setFocusEmulationEnabled', 'Page.enable', 'Page.setInterceptFileChooserDialog'], 'and sets the tab up again');
+
+  // While a dialog is open it must not let go: only the debugger can answer the dialog.
+  page.clickOpensDialog = { type: 'confirm', message: 'Sure?' };
+  await result('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  page.clickOpensDialog = undefined;
+  await sleep(2000);
+  assert.equal(debugging.size, 1, 'still attached');
+  assert.match(await refusal('session-a', 'page_snapshot', { tab: 100 }), /A dialog is open on this page/, 'and still knows about the dialog');
+  await result('session-a', 'page_click', { tab: 100, dialog: 'dismiss' });
+  await sleep(2600);
+  assert.equal(debugging.size, 0, 'once it is answered, the debugger lets go as usual');
 });
 
 test('a click that asks for a file, or opens a tab, says so', async () => {
