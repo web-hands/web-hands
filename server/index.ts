@@ -122,7 +122,10 @@ function createServer(): McpServer {
   server.registerTool(
     'page_scroll',
     {
-      description: 'Scroll a page by about one screen (up, down), to its top or bottom, or until the element with the given ref is in view.',
+      description:
+        'Scroll a page by about one screen (up, down), to its top or bottom, or until the element with the given ref is in view. ' +
+        'Feeds that load more as you go need this: the tab is in the background, and scrolling is what makes the page behave as if it were being looked at. ' +
+        'Chrome shows a "started debugging" bar while it does.',
       inputSchema: z.object({
         tab,
         to: z.enum(['up', 'down', 'top', 'bottom']).optional(),

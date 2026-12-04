@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><title>늦게 불러오는 목록</title><style>.item { height: 400px; border-bottom: 1px solid #999; }</style></head>
+<body>
+  <h1>늦게 불러오는 목록</h1>
+  <p id="state">불러온 횟수: 0</p>
+  <div id="list"></div>
+  <div id="sentinel" style="height: 10px"></div>
+  <script>
+    // The way most feeds work: when the marker at the end of the list comes into view, the next batch is added.
+    // Browsers work out "came into view" while drawing a frame, and they draw no frames for a tab nobody is looking at.
+    let batches = 0;
+    const add = () => {
+      batches++;
+      for (let i = 1; i <= 5; i++) {
+        const item = document.createElement('div');
+        item.className = 'item';
+        item.textContent = `${batches}번째 묶음의 ${i}번 글`;
+        document.getElementById('list').append(item);
+      }
+      document.getElementById('state').textContent = `불러온 횟수: ${batches} (보임 상태: ${document.visibilityState})`;
+    };
+    add();
+    new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting) && batches < 6) add(); }).observe(document.getElementById('sentinel'));
+  </script>
+</body>
+</html>

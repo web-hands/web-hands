@@ -123,10 +123,10 @@ test('page tools read only http(s) pages, pinned to the documents checked, in th
 
   assert.deepEqual(
     injections.map((injection) => injection.files?.[0] ?? 'call'),
-    ['snapshot.js', 'call', 'call', 'text.js', 'call', 'snapshot.js', 'call'],
+    ['snapshot.js', 'call', 'call', 'text.js', 'call', 'snapshot.js', 'call', 'call'],
   );
   assert.deepEqual(structuredClone(injections[0].target), { tabId: 100, documentIds: ['doc-100-0', 'doc-100-8'] });
-  assert.deepEqual(structuredClone(injections.at(-1).target), { tabId: 100, documentIds: ['doc-100-8'] }, 'a ref in a child frame is handled in that frame');
+  assert.deepEqual(structuredClone(injections.at(-2).target), { tabId: 100, documentIds: ['doc-100-8'] }, 'a ref in a child frame is handled in that frame');
   for (const injection of injections) {
     assert.equal(injection.world, undefined, "scripts must not run in the page's own world");
     assert.equal(injection.target.allFrames, undefined, 'scripts go to named documents, never to "all frames"');

@@ -17,6 +17,7 @@ type Api = {
   announce(): void;
   snapshot(all: boolean): FrameSnapshot;
   scroll(to: string | number): Scroll | Failed;
+  position(): Scroll;
   link(ref: number): { href: string } | Failed;
   token(): string;
   label(ref: number): { text: string } | Failed;
@@ -397,6 +398,7 @@ function install(): Api {
       if (!(anchor instanceof HTMLAnchorElement)) return { error: 'That element is not a link with an address. Following it needs a click, which is not available.' };
       return { href: anchor.href };
     },
+    position: scrollState,
     scroll(to) {
       if (typeof to === 'number') {
         const el = state_.elements.get(to)?.deref();

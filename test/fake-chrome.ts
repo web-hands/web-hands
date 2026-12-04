@@ -215,7 +215,7 @@ export function loadExtension(local: Record<string, unknown> = {}) {
           const href = links.get(injection.args[0]);
           return each(() => (href === undefined ? { error: 'not a link' } : { href }));
         }
-        if (source.includes('.scroll(')) return each(() => scroll);
+        if (source.includes('.scroll(') || source.includes('.position(')) return each(() => scroll);
         if (source.includes('.token(')) return each((frame) => `t${frame.frameId}`);
         if (source.includes('.label(')) return each((frame) => ({ text: `${page.kind} "in ${frame.url}"` }));
         if (source.includes('.point(')) {

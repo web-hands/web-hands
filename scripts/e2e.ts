@@ -212,6 +212,14 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   has(framed, `(text taken from the frame ${originA}/article.html)`, 'page_text says it read the frame');
   has(framed, 'FIRST-PARAGRAPH', 'and returns the article from inside the frame');
 
+  console.log('\na feed that loads more as you scroll');
+  has(text(await mcp.tool('tab_navigate', { tab, url: `${originA}/lazy.html` })), '늦게 불러오는 목록', 'the lazy-loading practice page opens');
+  has(text(await mcp.tool('page_snapshot', { tab, all: true })), '불러온 횟수: 1', 'at first only the first batch is there');
+  await mcp.tool('page_scroll', { tab, to: 'bottom' });
+  await mcp.tool('page_scroll', { tab, to: 'bottom' });
+  const fed = text(await mcp.tool('page_snapshot', { tab, all: true }));
+  check(/불러온 횟수: [3-6]/.test(fed), 'scrolling to the bottom twice loads more batches, although the tab is in the background', fed.split('\n').slice(0, 8).join('\n'));
+
   console.log('\nending up on a blocked site');
   const landed = text(await mcp.tool('tab_navigate', { tab, url: `${originA}/to-blocked` }));
   has(landed, `(not shown: blocked.localhost is blocked by the user's rules) | ${blocked}/secret.html`, 'a redirect to a blocked site is reported without the page title');

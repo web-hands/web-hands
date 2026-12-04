@@ -414,10 +414,18 @@ async function scroll(tabId: number, args: Record<string, unknown>): Promise<Scr
   } else {
     throw new Error('Give either to (up, down, top, bottom) or ref');
   }
+  // Chrome draws nothing for a tab nobody is looking at, and a page that loads more "when the end
+  // of the list comes into view" finds that out while a frame is drawn. With the debugger attached
+  // the tab behaves as if it were in front, so scrolling does what it does for a person. This is
+  // why scrolling, alone among the reading tools, shows Chrome's debugging bar.
+  await send(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
   const [frame] = await run(where.target, (to: string | number) => (globalThis as any).__webHands.scroll(to) as Scroll | { error: string }, [where.ref]);
   if (!frame) throw new Error('That frame is no longer on the page. Take a new snapshot.');
   if ('error' in frame.result) throw new Error(frame.result.error);
-  return frame.result;
+  // Give what the scroll set off a moment to arrive, then report where the page is: it may have grown.
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const [after] = await run({ tabId, documentIds: [(await readableFrames(tabId)).documents.get(0)!] }, () => (globalThis as any).__webHands.position() as Scroll, []);
+  return after?.result ?? frame.result;
 }
 
 // ---- Writing: clicking and typing ----------------------------------------------------------------
