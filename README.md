@@ -4,50 +4,40 @@ Lets a local AI agent operate your own Chrome, under site rules you set. No exte
 
 [한국어](README.ko.md)
 
-> **Status: early development.** Nothing is usable yet. This page will be filled in as the pieces land.
+> **Status: early version (0.1.0).** macOS and Chrome only, installed from source, tested with Claude Code. Reading has been used on real sites. Clicking, typing and uploading have so far been exercised only on the practice pages in this repository. Expect rough edges, and please report them.
 
-## What it will be
+## What it is
 
-- **Local only.** An MCP server, a native messaging host and a Chrome extension, all running on your machine. There is no web-hands server and web-hands collects nothing. Page content the agent reads is passed to the AI tool you connect, and what happens to it from there follows that tool's policy.
+- **Local only.** An MCP server, a native messaging host and a Chrome extension, all running on your machine. There is no web-hands server and web-hands collects nothing. Page content the agent reads is passed to the AI tool you connect, and what happens to it from there follows that tool's policy. See [PRIVACY.md](PRIVACY.md).
 - **You set the rules.** A rules file says, per site, whether the agent may do nothing, read, or write. Sites that are not listed ask you first.
-- **The extension enforces them.** Rules are checked at the last point before a page is touched, and writes ask for confirmation.
+- **The extension enforces them.** Rules are checked at the last point before a page is touched, and writes ask for confirmation in a Chrome window the agent cannot see or answer.
 
-## What it will not do
+The agent can open, navigate and close its own tabs, read the pages in them (outline, text, search, scroll, screenshot), and, where you allow writing, click, type, choose from dropdowns, upload files and answer dialogs. It works in background tabs, kept in a tab group named "web-hands". It never touches tabs you opened yourself.
 
-No detection evasion (pretending to be human, solving CAPTCHAs, dodging rate limits) and no bulk scraping or crawling features.
+## Install
 
-## Development
-
-Requires Node.js 22 or later and macOS.
+You need macOS, Chrome, Node.js 22 or later, and Claude Code.
 
 ```sh
+git clone https://github.com/web-hands/web-hands.git
+cd web-hands
 npm install
-npm test         # builds first, then runs the tests
 npm run setup    # builds, installs the native host for your user, prints the remaining steps
-npm run doctor   # checks every link between Claude Code and the extension
 ```
 
-`npm run setup` writes to two places outside this folder: `~/.web-hands/` (the host, its launcher and the activity log) and Chrome's `NativeMessagingHosts` folder (one file that tells Chrome where the host is). It does not load the extension or change your Claude Code configuration; it prints how to do both.
+`npm run setup` writes to two places outside this folder: `~/.web-hands/` (the host, its launcher, your rules and settings, and the activity log) and Chrome's `NativeMessagingHosts` folder (one file that tells Chrome where the host is). It does not load the extension or change your Claude Code configuration. It prints how to do both, with the exact paths:
 
-The agent can open, navigate and close its own tabs, read the pages in them (outline, text, search, scroll, screenshot), and, where you allow writing, click, type, choose from dropdowns, upload files and answer dialogs. It never touches tabs you opened yourself.
+1. **Load the extension.** Open `chrome://extensions`, turn on "Developer mode", click "Load unpacked" and choose the `dist/extension` folder (not `extension`). The ID on its card must match the one setup printed.
+2. **Register the MCP server.** `claude mcp add --scope user web-hands -- node /path/to/web-hands/dist/server/index.js`
+3. **Check.** `npm run doctor` checks every link between Claude Code and the extension and says which one is broken.
 
-`npm run e2e` checks all of this in your real Chrome against the practice pages in `test/pages`, served from localhost. It opens background tabs and closes them. It needs you at the keyboard: Chrome asks about a few local addresses, about writing, and about uploading a small sample file, and the script tells you what to answer each time.
+Then start a new Claude Code session and ask it to open a page. The first time the agent goes to a site, Chrome asks you what to allow there.
 
-## Seeing what it did
+The extension asks for access to all sites, the debugger, and native messaging. What it does with them is decided by your rules; the reasons are under [Writing](#writing) and [What it stops, and what it does not](#what-it-stops-and-what-it-does-not).
 
-Click the web-hands icon in Chrome's toolbar. The page that opens shows:
+**Update:** `git pull`, `npm install`, `npm run setup`, then press the reload button on the extension's card and start a new Claude Code session. Run `npm run setup` again after switching Node versions too.
 
-- the sites the agent may write to right now and for how much longer, with a button that withdraws all of it;
-- the rules in force (which can differ from `rules.json` while a change waits for your approval);
-- recent activity, newest first: every tool call, every refusal, every question you were asked and what you answered. Tick "refused only" to see just what was stopped.
-
-The same record is kept as text in `~/.web-hands/log/`, one file per day. Nothing is sent anywhere. `~/.web-hands/config.json` has two settings:
-
-```json
-{ "keepDays": 30, "logText": false }
-```
-
-`keepDays` is how many days of log files to keep. With `logText` off, the log records how many characters were typed, not what; turn it on to record the text as well, which includes anything typed into password fields. Page content and screenshots are never logged.
+**Remove:** remove the extension in `chrome://extensions`, run `claude mcp remove --scope user web-hands`, and delete `~/.web-hands` and `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.web_hands.host.json`.
 
 ## Site rules
 
@@ -89,10 +79,63 @@ The same record is kept as text in `~/.web-hands/log/`, one file per day. Nothin
 - **Screenshots** are refused on pages that embed frames your rules do not allow reading, because the picture would show them.
 - Not supported: uploading into a file field inside a frame from another site; keyboard shortcuts with modifier keys; drag and drop.
 
-`block` stops the agent from opening and reading a site. It does not stop Chrome from connecting to it: a page on an allowed site can redirect to a blocked one or embed it, and Chrome will load it. web-hands then refuses to read it.
+## Seeing what it did
+
+Click the web-hands icon in Chrome's toolbar. The page that opens shows:
+
+- the sites the agent may write to right now and for how much longer, with a button that withdraws all of it;
+- the rules in force (which can differ from `rules.json` while a change waits for your approval);
+- recent activity, newest first: every tool call, every refusal, every question you were asked and what you answered. Tick "refused only" to see just what was stopped.
+
+The same record is kept as text in `~/.web-hands/log/`, one file per day. Nothing is sent anywhere. `~/.web-hands/config.json` has two settings:
+
+```json
+{ "keepDays": 30, "logText": false }
+```
+
+`keepDays` is how many days of log files to keep. With `logText` off, the log records how many characters were typed, not what; turn it on to record the text as well, which includes anything typed into password fields. Page content and screenshots are never logged.
+
+## What it stops, and what it does not
+
+**It stops**
+
+- an agent that was fooled by instructions hidden in a page from opening or operating a site you did not allow;
+- writing or uploading without your confirmation;
+- opening files on your Mac in the browser to read them;
+- the agent editing the rules file to give itself more permission.
+
+**It does not stop**
+
+- **Other programs on your account.** An agent with terminal access, or any program running as you, can touch web-hands' code or its socket directly. An extension loaded from a folder can have its files changed. An install from the Chrome Web Store, where Chrome protects the files, is planned.
+- **Information moving between sites you allowed.** If the agent reads something on site A and types it into site B where writing is allowed, the rules cannot tell. The confirmation before writing is the defence.
+- **Leaks through the address.** Opening or navigating to a URL can carry content in the address, and on a site you allowed for reading it happens without a question. That site's server receives it. A site the agent has not been to asks first, so the defence is not to allow reading broadly on sites you do not trust. The log keeps the full address of every move.
+- **Chrome connecting to a blocked site.** `block` stops the agent from opening and reading a site. A page on an allowed site can still redirect to a blocked one or embed it, and Chrome will load it. web-hands does not read it, and does not report the title of a tab that ended up there.
+- **The agent erasing the activity log.** The agent can edit `config.json`, and an agent with file access can delete the log files. The log is for you to look back on, not evidence that is protected from the agent.
+- **Prompt injection itself.** There is no complete defence. Fixed rules only limit how far the damage can go.
+
+To report a security problem, see [SECURITY.md](SECURITY.md).
+
+## What it will not do
+
+No detection evasion (pretending to be human, solving CAPTCHAs, dodging rate limits) and no bulk scraping or crawling features.
+
+## Your responsibility
+
+Keeping to the terms of use of each site you use this on is your responsibility. Many sites restrict automated access.
+
+## Development
+
+```sh
+npm test         # builds first, then runs the tests
+npm run e2e      # checks the tools in your real Chrome
+```
+
+`npm run e2e` runs against the practice pages in `test/pages`, served from localhost. It opens background tabs and closes them. It needs you at the keyboard: Chrome asks about a few local addresses, about writing, and about uploading a small sample file, and the script tells you what to answer each time.
+
+Some tests run only on macOS.
 
 ## License
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](LICENSE). Third-party code is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 This project is not affiliated with Google, Anthropic, or any website.
