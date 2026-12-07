@@ -32,6 +32,19 @@ test('child frames are placed under their iframe, nested frames included', () =>
   ]);
 });
 
+test('only the field the cursor is really in is marked focused', () => {
+  // Every document remembers a focused element. The top page points at the first frame, so the second frame's is stale.
+  const page = mergeFrames([
+    { frameId: 0, snapshot: { ...frame('top', 'https://example.com/', [{ depth: 0, text: 'textbox "Search"', ref: 1 }, { depth: 0, text: 'iframe', frame: 'editor' }, { depth: 0, text: 'iframe', frame: 'old' }]), focus: { frame: 'editor' } } },
+    { frameId: 4, snapshot: { ...frame('editor', 'about:srcdoc', [{ depth: 0, text: 'textbox ""', ref: 1 }]), focus: { ref: 1 } } },
+    { frameId: 5, snapshot: { ...frame('old', 'https://example.com/old', [{ depth: 0, text: 'textbox "Old"', ref: 1 }]), focus: { ref: 1 } } },
+  ]);
+  assert.deepEqual(page.lines.filter((line) => line.text.endsWith(' focused')), [{ depth: 1, text: 'textbox "" focused', ref: 'f4e1' }]);
+  // A page that claims the focus is in a frame that does not exist, or in itself, marks nothing and does not loop.
+  const forged = mergeFrames([{ frameId: 0, snapshot: { ...frame('top', 'https://example.com/', [{ depth: 0, text: 'textbox "A"', ref: 1 }]), focus: { frame: 'top' } } }]);
+  assert.equal(forged.lines.some((line) => line.text.includes('focused')), false);
+});
+
 test('a frame that cannot be placed is still shown, and a forged token cannot duplicate or loop frames', () => {
   const page = mergeFrames([
     // The top frame points twice at the same child, and the child points back at the top.

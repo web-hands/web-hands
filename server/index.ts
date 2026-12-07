@@ -155,7 +155,7 @@ function createServer(): McpServer {
     'page_click',
     {
       description:
-        'Click an element, given its ref from a snapshot. Only on sites the user has opened to writing; the user may be asked to confirm in Chrome, and this call waits for the answer. ' +
+        'Click an element, given its ref from a snapshot. Plain text has a ref as well, for pages that react to a click on it (an editor that draws its own title and body). Only on sites the user has opened to writing; the user may be asked to confirm in Chrome, and this call waits for the answer. ' +
         'If the click loads another page, the tab is reported at its new address. ' +
         'To answer a dialog (alert, confirm, prompt) that is open on the page, give dialog instead of ref.',
       inputSchema: z.object({
@@ -173,7 +173,7 @@ function createServer(): McpServer {
     {
       description:
         'Type into a text field (text), replace what is there (clear), press a key such as Enter or Tab (key), or choose an option of a dropdown by its text (select). ' +
-        'The element is clicked first to put the cursor in it. Only on sites the user has opened to writing; the user may be asked to confirm in Chrome.',
+        'The element is clicked first to put the cursor in it, unless the cursor is already there (a snapshot marks that element "focused"). Only on sites the user has opened to writing; the user may be asked to confirm in Chrome.',
       inputSchema: z.object({
         tab,
         ref,

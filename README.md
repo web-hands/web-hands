@@ -75,9 +75,10 @@ The extension asks for access to all sites, the debugger, and native messaging. 
 - **Frames.** To act on an element inside a frame, writing must be allowed on the frame's site and on the site of the page around it.
 - **Real input.** Clicks and keys are sent as real input events through Chrome's debugger, which is why Chrome shows a "started debugging this browser" bar while the agent writes. It goes away about 20 seconds after the last action. web-hands sends the debugger a short fixed list of commands (mouse, keys, text, screenshot, set a file, answer a dialog) and none that run script in a page.
 - **A click goes to whatever is at that spot.** If another element covers the target, the click is refused. Text is typed only after the cursor is confirmed to be in the field.
+- **Editors that draw their own text.** Plain text can be clicked like a control, and the outline marks the field that holds the cursor as `focused`, even when that field is hidden. So the agent can click an editor's title or body and then type into the unseen field the editor takes its keys from. What is typed arrives as plain characters.
 - **Dialogs.** When a page opens an alert, confirm or prompt, the agent is told what it says and the page's other tools wait. Dismissing it needs no confirmation; accepting it counts as a write.
 - **Screenshots** are refused on pages that embed frames your rules do not allow reading, because the picture would show them.
-- Not supported: uploading into a file field inside a frame from another site; keyboard shortcuts with modifier keys; drag and drop.
+- Not supported: uploading into a file field inside a frame from another site; keyboard shortcuts with modifier keys; pasting, including formatted text; drag and drop.
 
 ## Seeing what it did
 

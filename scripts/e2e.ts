@@ -280,6 +280,15 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   page = await see();
   has(page, '제출됨: 새 제목', 'Enter submits the form');
   has(page, /input #title trusted=true/, 'the input events are real (trusted)');
+  // An editor that draws its own text: click the words, then type into the field that got the cursor.
+  await mcp.tool('page_click', { tab, ref: refOf(page, 'text "여기를 눌러 쓰기"') });
+  page = await see();
+  has(page, /click #canvas trusted=true/, 'plain text can be clicked, through to the box behind it');
+  const hiddenField = refOf(page, 'textbox ""[^\\n]*focused');
+  check(hiddenField !== undefined, 'the hidden field that took the cursor is listed and marked focused', page);
+  const typedBlind = await mcp.tool('page_type', { tab, ref: hiddenField, text: '캔버스에 쓴 글' });
+  check(typedBlind.isError !== true, 'typing into a focused field with no visible area needs no click', text(typedBlind));
+  has(await see(), '캔버스 내용: 캔버스에 쓴 글', 'the text arrives in the editor');
   await mcp.tool('page_type', { tab, ref: refOf(page, 'textbox "본문"'), text: '첫 줄' });
   await mcp.tool('page_type', { tab, ref: refOf(page, 'textbox "편집기"'), text: '편집기에 쓴 글' });
   page = await see();

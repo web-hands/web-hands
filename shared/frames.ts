@@ -19,6 +19,21 @@ export function mergeFrames(frames: FrameResult[]): PageSnapshot {
   // shown. Which frames exist, and their ids, come from Chrome.
   const byToken = new Map(frames.map((frame) => [frame.snapshot.token, frame]));
   const placed = new Set<FrameResult>();
+
+  // Where the cursor is. Every document remembers a focused element of its own, including frames
+  // the focus left long ago, so the answer is followed down from the top page: only the frame the
+  // page above points at counts.
+  let focused: { frame: FrameResult; ref: number } | undefined;
+  for (let at: FrameResult | undefined = top, seen = new Set<FrameResult>(); at && !seen.has(at); ) {
+    seen.add(at);
+    const focus: FrameSnapshot['focus'] = at.snapshot.focus;
+    if (focus === undefined) break;
+    if ('ref' in focus) {
+      focused = { frame: at, ref: focus.ref };
+      break;
+    }
+    at = byToken.get(focus.frame);
+  }
   const lines: PageLine[] = [];
 
   const add = (frame: FrameResult, depth: number): void => {
@@ -28,7 +43,7 @@ export function mergeFrames(frames: FrameResult[]): PageSnapshot {
       const usable = child !== undefined && !placed.has(child);
       lines.push({
         depth: depth + line.depth,
-        text: usable ? `${line.text} ${child.snapshot.url}` : line.text,
+        text: (usable ? `${line.text} ${child.snapshot.url}` : line.text) + (focused?.frame === frame && focused.ref === line.ref ? ' focused' : ''),
         ...(line.ref === undefined ? {} : { ref: refName(frame.frameId, line.ref) }),
       });
       if (usable) add(child, depth + line.depth + 1);

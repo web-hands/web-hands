@@ -253,8 +253,9 @@ function install(): Api {
         const alt = squash(el.getAttribute('alt'), 120);
         if (alt && shown(el)) lines.push({ depth, text: `img ${quote(alt)}` });
       } else if (!holdsShadow(el) && !el.querySelector(STRUCTURE)) {
+        // Plain text has a ref too: some pages react to a click on it (the title line of an editor that draws its own text).
         const text = squash(plain(el), 300);
-        if (text && shown(el)) lines.push({ depth, text: `text ${quote(text)}` });
+        if (text && shown(el)) lines.push({ depth, text: `text ${quote(text)}`, ref: refFor(el) });
       } else {
         // What a custom element draws is its shadow tree; its own children appear only where that tree has slots for them.
         walk((el.shadowRoot ?? el).childNodes, depth);
@@ -276,8 +277,30 @@ function install(): Api {
     }
 
     if (document.body) visit(document.body, 0);
+
+    // Whatever holds the keyboard focus is always listed, even if it is hidden or has no size:
+    // editors that draw their own text take the keys in a field nobody sees, and that field is
+    // the one to type into.
+    const active = activeElement();
+    if (active?.matches('iframe,frame')) {
+      const token = state_.children.get(active);
+      if (token !== undefined && !lines.some((line) => line.frame === token)) lines.push({ depth: 0, text: 'iframe (not visible)', frame: token });
+    } else if (active) {
+      const ref = refFor(active);
+      if (!lines.some((line) => line.ref === ref)) lines.push({ depth: 0, text: `${describe(active)}${state(active)} (not visible)`, ref });
+    }
     return lines;
   }
+
+  /** The element that has the keyboard focus in this document, looking inside shadow roots; nothing when it is the page itself. */
+  const activeElement = (): Element | undefined => {
+    let active = document.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    return active && active !== document.body && active !== document.documentElement ? active : undefined;
+  };
+  const describe = (el: Element) => `${role(el) === 'element' ? 'text' : role(el)} ${quote(name(el))}`;
+  // Text that lets the pointer through (a placeholder) is clicked by clicking what is behind it.
+  const standIns = new WeakMap<Element, WeakRef<Element>>();
 
   const GONE: Failed = { error: 'That ref is not on the page (any more). Take a new snapshot.' };
   const find = (ref: number): Element | undefined => {
@@ -302,7 +325,11 @@ function install(): Api {
       if (window.parent !== window) window.parent.postMessage({ __webHandsFrame: state_.token }, '*');
     },
     snapshot(all) {
-      return { token: state_.token, title: document.title, url: location.href, scroll: scrollState(), lines: build(all) };
+      const lines = build(all);
+      const active = activeElement();
+      const child = active?.matches('iframe,frame') ? state_.children.get(active) : undefined;
+      const focus = child !== undefined ? { frame: child } : active && !active.matches('iframe,frame') ? { ref: refFor(active) } : undefined;
+      return { token: state_.token, title: document.title, url: location.href, scroll: scrollState(), lines, ...(focus ? { focus } : {}) };
     },
     token: () => state_.token,
 
@@ -311,7 +338,7 @@ function install(): Api {
 
     label(ref) {
       const el = find(ref);
-      return el ? { text: `${role(el)} ${quote(name(el))}` } : GONE;
+      return el ? { text: describe(el) } : GONE;
     },
 
     // The point to click, in this frame's own coordinates. The element is scrolled into view
@@ -326,11 +353,16 @@ function install(): Api {
       if (box.top < 0 || box.left < 0 || box.bottom > innerHeight || box.right > innerWidth) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       // The first box, not the bounding box: a link that wraps over two lines has a bounding box whose centre may be empty.
       const rect = [...el.getClientRects()].find((box) => box.width > 0 && box.height > 0);
-      if (!rect) return { error: 'That element has no visible area to click.' };
+      if (!rect) return { error: 'That element has no visible area to click. If it is the hidden field an editor types into, click the visible text of the editor first: a snapshot then marks the field holding the cursor as focused, and typing into that one needs no click.' };
       const at = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
       const hit = document.elementFromPoint(at.x, at.y);
       // A click on a control's label reaches the control, so a label in front of it is not in the way.
-      if (!hit || !(el.contains(hit) || hit.closest('label')?.control === el)) {
+      // Placeholder text often lets the pointer through to the box it sits in. A person clicking
+      // the words clicks that box, so the box stands in for the text, but nothing further away does.
+      const behind = hit !== null && role(el) === 'element' && getComputedStyle(el).pointerEvents === 'none' && (hit.contains(el) || el.parentElement?.contains(hit) === true);
+      if (behind) standIns.set(el, new WeakRef(hit!));
+      else standIns.delete(el);
+      if (!hit || !(el.contains(hit) || hit.closest('label')?.control === el || behind)) {
         return { error: `Something else is in front of that element${hit ? ` (${role(hit)} ${quote(name(hit))})` : ''}. Take a new snapshot.` };
       }
       return at;
@@ -362,7 +394,7 @@ function install(): Api {
       const el = find(ref);
       if (!el) return false;
       const labels = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement ? [...(el.labels ?? [])] : [];
-      return el.matches(':hover') || labels.some((label) => label.matches(':hover'));
+      return el.matches(':hover') || labels.some((label) => label.matches(':hover')) || standIns.get(el)?.deref()?.matches(':hover') === true;
     },
 
     // Typed text goes wherever the focus is, so the focus is checked before anything is typed.

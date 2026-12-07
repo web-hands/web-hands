@@ -64,7 +64,8 @@ export type FrameLine = {
 };
 
 export type Scroll = { y: number; height: number; viewport: number };
-export type FrameSnapshot = { token: string; title: string; url: string; scroll: Scroll; lines: FrameLine[] };
+/** `focus` says where the keyboard focus is in this document: on one of its elements, or inside the child frame that announced a token. */
+export type FrameSnapshot = { token: string; title: string; url: string; scroll: Scroll; lines: FrameLine[]; focus?: { ref: number } | { frame: string } };
 
 /** A whole tab: every frame's lines merged, with refs made unique across frames ("e5", or "f12e5" inside frame 12). */
 export type PageLine = { depth: number; text: string; ref?: string };
