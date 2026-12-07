@@ -54,7 +54,10 @@ const blocked = `http://blocked.localhost:${(a.address() as AddressInfo).port}`;
 // And a fourth, for a frame from another site where writing is allowed.
 const frameSite = `http://frame.localhost:${(a.address() as AddressInfo).port}`;
 
-const mcp = await startServer(dir);
+// With the extension in more than one Chrome profile, say which one to run in: WEB_HANDS_E2E_PROFILE=work npm run e2e
+const profile = process.env.WEB_HANDS_E2E_PROFILE;
+const started = await startServer(dir);
+const mcp = { ...started, tool: (name: string, args: Record<string, unknown> = {}) => started.tool(name, name === 'tab_open' && profile ? { ...args, profile } : args) };
 const tabs: number[] = [];
 try {
   console.log(`site rules

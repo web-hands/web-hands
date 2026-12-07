@@ -12,18 +12,23 @@ import { checkUrl } from '../shared/url.js';
 import { built, startHost, startServer, tempDir, until } from './helpers.js';
 
 /** Behaves like the extension's tools, including keeping each session's tabs apart. */
-function fakeExtension() {
+/** `firstTab`: Chrome numbers tabs across all its profiles, so two stand-ins must not hand out the same numbers. */
+function fakeExtension(firstTab = 1) {
   const tabs: (TabInfo & { session: string })[] = [];
   return (request: ExtRequest): unknown => {
     if (request.tool === 'tab_open') {
       const checked = checkUrl(request.args.url);
       if (!checked.ok) throw new Error(checked.error);
-      const tab = { id: tabs.length + 1, title: `Title of ${checked.url}`, url: checked.url, session: request.session };
+      const tab = { id: tabs.length + firstTab, title: `Title of ${checked.url}`, url: checked.url, session: request.session };
       tabs.push(tab);
       return { id: tab.id, title: tab.title, url: tab.url };
     }
     if (request.tool === 'tabs_list') {
       return tabs.filter((tab) => tab.session === request.session).map(({ id, title, url }) => ({ id, title, url }));
+    }
+    if (request.tool === 'page_text') {
+      if (!tabs.some((tab) => tab.id === request.args.tab && tab.session === request.session)) throw new Error(`Tab ${String(request.args.tab)} is not one of this session's tabs. Use tabs_list to see them.`);
+      return { title: 'T', url: 'https://example.com/', text: `text of tab ${String(request.args.tab)}`, total: 10 };
     }
     throw new Error(`Unknown tool: ${request.tool}`);
   };
@@ -52,7 +57,8 @@ test('two sessions open tabs through the host and each sees only its own', { tim
   assert.match(text(blocked), /only http and https/);
 
   await t.test('the socket and the folder are private to the user', () => {
-    assert.equal(statSync(join(dir, 'host.sock')).mode & 0o777, 0o600);
+    assert.equal(statSync(host.socket).mode & 0o777, 0o600);
+    assert.equal(statSync(join(dir, 'hosts')).mode & 0o777, 0o700);
     assert.equal(statSync(join(dir, 'log')).mode & 0o777, 0o700);
   });
 
@@ -75,7 +81,7 @@ test('two sessions open tabs through the host and each sees only its own', { tim
   await t.test('when Chrome goes away the tool says so instead of hanging', async () => {
     host.child.stdin!.end(); // Chrome closes stdin to stop the host
     await once(host.child, 'exit');
-    assert.equal(existsSync(join(dir, 'host.sock')), false, 'the host removes its socket on the way out');
+    assert.equal(existsSync(host.socket), false, 'the host removes its socket on the way out');
     const result = await a.tool('tabs_list');
     assert.equal(result.isError, true);
     assert.match(text(result), /Chrome is not connected/);
@@ -88,17 +94,98 @@ test('two sessions open tabs through the host and each sees only its own', { tim
   });
 });
 
-test('a second host refuses to start and leaves the first one working', { timeout: 20_000 }, async (t) => {
+test('two Chrome profiles: each has a host, a tab opens in the one that is named, and calls follow the tab', { timeout: 30_000 }, async (t) => {
   const dir = tempDir();
-  const first = await startHost(dir, fakeExtension());
-  t.after(() => first.child.kill());
+  const personal = await startHost(dir, fakeExtension(1), undefined, 'personal');
+  const server = await startServer(dir);
+  t.after(() => [personal.child, server.child].forEach((child) => child.kill()));
 
-  assert.throws(() => execFileSync(process.execPath, [built('host.mjs')], { env: { ...process.env, WEB_HANDS_DIR: dir }, input: '' }));
-  assert.match(readFileSync(join(dir, 'host-error.log'), 'utf8'), /already running/);
+  // With one profile nothing changes: no name is needed and none is shown.
+  assert.match(text(await server.tool('tab_open', { url: 'https://example.com/one' })), /Opened tab 1\./);
+  assert.doesNotMatch(text(await server.tool('tabs_list')), /profile/i);
 
+  const work = await startHost(dir, fakeExtension(100), undefined, 'work');
+  t.after(() => work.child.kill());
+
+  // With two, the agent has to say which, and is told to ask the user if it does not know.
+  const unsaid = await server.tool('tab_open', { url: 'https://example.com/two' });
+  assert.equal(unsaid.isError, true);
+  assert.match(text(unsaid), /More than one Chrome profile is connected: personal, work\..*ask them/s);
+  assert.deepEqual(work.received.filter((tool) => tool === 'tab_open'), [], 'and nothing was opened anywhere');
+  assert.deepEqual(personal.received.filter((tool) => tool === 'tab_open'), ['tab_open']);
+  const unknown = await server.tool('tab_open', { url: 'https://example.com/two', profile: 'school' });
+  assert.match(text(unknown), /No connected Chrome profile is named "school"\. Connected: personal, work/);
+
+  assert.match(text(await server.tool('tab_open', { url: 'https://example.com/two', profile: 'work' })), /Opened tab 100\.\n.*tab 100 \(profile work\)/s);
+  assert.deepEqual(work.received.filter((tool) => tool === 'tab_open'), ['tab_open']);
+  assert.deepEqual(personal.received.filter((tool) => tool === 'tab_open'), ['tab_open'], 'the other profile heard nothing of it');
+
+  const list = text(await server.tool('tabs_list'));
+  assert.match(list, /^Connected Chrome profiles: personal, work\./);
+  assert.match(list, /tab 1 \(profile personal\): .*\n.*tab 100 \(profile work\): /);
+
+  // A call that names a tab goes to the profile the tab is in, and only there.
+  assert.match(text(await server.tool('page_text', { tab: 100 })), /text of tab 100/);
+  assert.match(text(await server.tool('page_text', { tab: 1 })), /text of tab 1/);
+  assert.deepEqual(work.received.filter((tool) => tool === 'page_text'), ['page_text']);
+  assert.deepEqual(personal.received.filter((tool) => tool === 'page_text'), ['page_text']);
+  // Another session finds its way to a tab it has not seen, and is refused in both profiles.
+  const other = await startServer(dir);
+  t.after(() => other.child.kill());
+  assert.match(text(await other.tool('page_text', { tab: 100 })), /not one of this session's tabs/);
+
+  // The log says which profile each thing happened in, and each profile is shown only its own.
+  const lines = readFileSync(join(dir, 'log', readdirSync(join(dir, 'log'))[0]!), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(lines.filter((line) => line.tool === 'tab_open' && line.ok).map((line) => [line.profile, line.url]), [['personal', 'https://example.com/one'], ['work', 'https://example.com/two']]);
+  work.notify({ log: { id: 'w', limit: 100 } });
+  await until(() => work.logs.length === 1, 'the log to be read back');
+  assert.deepEqual([...new Set(work.logs[0]!.entries.map((entry) => entry.profile))], ['work']);
+
+  // The user renames a profile while everything is running: the new name is the one that works.
+  work.notify({ profile: 'office' });
+  await until(() => work.rules.length >= 2, 'the host to take the new name');
+  assert.match(text(await server.tool('tabs_list')), /Connected Chrome profiles: office, personal\./);
+
+  // Two profiles with one name cannot be told apart, so that name opens nothing.
+  work.notify({ profile: 'personal' });
+  await until(() => work.rules.length >= 3, 'the host to take the new name');
+  const twins = await server.tool('tab_open', { url: 'https://example.com/three', profile: 'personal' });
+  assert.equal(twins.isError, true);
+  assert.match(text(twins), /both named "personal"/);
+
+  // One profile closes: the other goes on working, and its tab is still reachable.
+  work.child.stdin!.end();
+  await once(work.child, 'exit');
+  assert.match(text(await server.tool('page_text', { tab: 1 })), /text of tab 1/);
+  assert.doesNotMatch(text(await server.tool('tabs_list')), /profile/i);
+});
+
+test('a profile with a rules file of its own uses that file and no other', { timeout: 20_000 }, async (t) => {
+  const dir = tempDir();
+  writeFileSync(join(dir, 'rules.json'), '{"default":"ask","sites":{"shared.example":"write"}}');
+  writeFileSync(join(dir, 'rules.work.json'), '{"default":"block","sites":{}}');
+  const personal = await startHost(dir, fakeExtension(1), undefined, 'personal');
+  const work = await startHost(dir, fakeExtension(100), undefined, 'work');
+  t.after(() => [personal.child, work.child].forEach((child) => child.kill()));
+  await until(() => personal.rules.length === 1 && work.rules.length === 1, 'both hosts to send their rules');
+  assert.deepEqual([personal.rules[0]!.file, personal.rules[0]!.text], ['rules.json', '{"default":"ask","sites":{"shared.example":"write"}}']);
+  assert.deepEqual([work.rules[0]!.file, work.rules[0]!.text], ['rules.work.json', '{"default":"block","sites":{}}']);
+
+  // An answer the user gives in a profile is written to the file that profile uses.
+  work.notify({ save: { site: 'intranet.example', level: 'read' } });
+  personal.notify({ save: { site: 'news.example', level: 'read' } });
+  await until(() => personal.rules.length === 2 && work.rules.length === 2, 'the saved rules to come back');
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'rules.work.json'), 'utf8')), { default: 'block', sites: { 'intranet.example': 'read' } });
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'rules.json'), 'utf8')), { default: 'ask', sites: { 'shared.example': 'write', 'news.example': 'read' } });
+
+  // The file appears later (the agent can create it): the profile switches to it at the next call, and
+  // the extension, which compares against what is in force, treats anything it adds as a raise.
   const server = await startServer(dir);
   t.after(() => server.child.kill());
-  assert.match(text(await server.tool('tabs_list')), /No tabs/);
+  writeFileSync(join(dir, 'rules.personal.json'), '{"default":"read","sites":{}}');
+  await server.tool('tabs_list');
+  assert.deepEqual([personal.rules.at(-1)!.file, personal.rules.at(-1)!.text], ['rules.personal.json', '{"default":"read","sites":{}}']);
+  assert.equal(work.rules.length, 2, 'the other profile is not sent anything');
 });
 
 test('the host carries rules.json to the extension, and only the extension can have it written', { timeout: 20_000 }, async (t) => {
@@ -135,7 +222,7 @@ test('the host carries rules.json to the extension, and only the extension can h
   host.notify({ event: { event: 'site-question', site: 'new.example', answer: 'read' } });
   await until(() => logged().some((line) => line.event === 'site-question'), 'the event to be logged');
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(rulesPath, 'utf8')).sites), ['a.example', 'new.example']);
-  assert.deepEqual(logged().at(-1), { ts: logged().at(-1).ts, event: 'site-question', site: 'new.example', answer: 'read' });
+  assert.deepEqual(logged().at(-1), { ts: logged().at(-1).ts, profile: 'main', event: 'site-question', site: 'new.example', answer: 'read' });
 
   // A program that connects to the socket, as an MCP server does, cannot do any of that.
   const before = readFileSync(rulesPath, 'utf8');
@@ -145,7 +232,7 @@ test('the host carries rules.json to the extension, and only the extension can h
     { rules: { text: '{"default":"read","sites":{}}', stamp: 'x' } },
     { type: 'call', id: 1, tool: 'save', args: { site: 'evil.example', level: 'write' } },
   ]) {
-    const socket = net.connect(join(dir, 'host.sock'));
+    const socket = net.connect(host.socket);
     await once(socket, 'connect');
     socket.write(JSON.stringify({ type: 'hello', session: 'intruder' }) + '\n' + JSON.stringify(line) + '\n');
     await sleep(60);
@@ -210,7 +297,7 @@ test('the activity log keeps what was typed only if asked to, forgets old days, 
 
   // By default only the length of typed text is written down.
   const typed = await server.tool('page_type', { tab: 1, ref: 'e1', text: 'my secret words', key: 'Enter' });
-  assert.deepEqual({ ...today().at(-1), ts: 0, ms: 0, session: '' }, { ts: 0, session: '', tool: 'page_type', site: 'shop.example', ref: 'e1', key: 'Enter', chars: 15, ok: false, error: 'Unknown tool: page_type', ms: 0 });
+  assert.deepEqual({ ...today().at(-1), ts: 0, ms: 0, session: '' }, { ts: 0, profile: 'main', session: '', tool: 'page_type', site: 'shop.example', ref: 'e1', key: 'Enter', chars: 15, ok: false, error: 'Unknown tool: page_type', ms: 0 });
   assert.doesNotMatch(JSON.stringify(typed), /shop\.example/, 'the site is for the log, not for the caller');
   assert.doesNotMatch(readFileSync(join(logDir, `${day(0)}.jsonl`), 'utf8'), /secret/);
 
@@ -268,7 +355,18 @@ test('setup installs a host that Chrome can start', { timeout: 20_000, skip: pro
   const { spawn } = await import('node:child_process');
   const host = spawn(manifest.path, [], { env: { WEB_HANDS_DIR: dir, PATH: '/usr/bin:/bin' }, stdio: ['pipe', 'pipe', 'inherit'] });
   try {
-    await until(() => existsSync(join(dir, 'host.sock')), 'the installed host to start');
+    // It opens its socket once the extension has said which profile it is in, and not before.
+    const { frame } = await import('../shared/native.js');
+    await until(() => existsSync(join(dir, 'hosts')), 'the installed host to start');
+    host.stdin!.write(frame({ save: { site: 'early.example', level: 'read' } }));
+    await sleep(200);
+    assert.deepEqual(readdirSync(join(dir, 'hosts')), [], 'no socket before the profile is known');
+    assert.doesNotMatch(readFileSync(join(dir, 'rules.json'), 'utf8'), /early\.example/, 'and nothing is written for a profile that has not said its name');
+    host.stdin!.write(frame({ profile: '../evil' }));
+    await sleep(200);
+    assert.deepEqual(readdirSync(join(dir, 'hosts')), [], 'a name that is not a plain word is not accepted');
+    host.stdin!.write(frame({ profile: 'main' }));
+    await until(() => existsSync(join(dir, 'hosts', `${host.pid}.sock`)), 'the installed host to start');
   } finally {
     host.kill();
   }

@@ -5,7 +5,7 @@ import { HOST_NAME, isRecord, type ExtReply, type Acted, type FileInfo, type Fil
 import { hostOf } from '../shared/rules.js';
 import { checkUrl } from '../shared/url.js';
 import { chooserSince, dialogOn, dialogOpens, onUserStop, send } from './debugger.js';
-import { forgetWriteAllowances, levelOf, onRulesPush, overview, permit, permitUpload, permitWrite, readable, rulesSettled, rulesStatus, setNotifier } from './permits.js';
+import { forgetWriteAllowances, levelOf, onRulesPush, overview, permit, permitUpload, permitWrite, profileName, readable, renameProfile, rulesSettled, rulesStatus, setNotifier, usedRulesFile } from './permits.js';
 
 // "Cancel" on Chrome's debugging bar is the user saying stop: nothing may be written anywhere until they allow it again.
 onUserStop(() => void forgetWriteAllowances('the user cancelled debugging'));
@@ -26,6 +26,8 @@ function connect(): void {
   port = opened;
   showStatus();
   setNotifier((notice) => opened.postMessage(notice));
+  // The host does nothing until it knows which profile this is: the name decides which rules file applies.
+  void profileName().then((name) => port === opened && opened.postMessage({ profile: name }));
   opened.onMessage.addListener((message: unknown) => {
     if (!isRecord(message)) return;
     if (isRecord(message.rules)) return onRulesPush(message.rules as RulesPush['rules']);
@@ -123,6 +125,10 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
   if (request === 'load') {
     void Promise.all([overview(), recentLog(300)]).then(([state, log]) => respond({ connected: port !== undefined, ...state, log }));
     return true; // the answer comes later
+  }
+  if (request === 'rename') {
+    void renameProfile((message as Record<string, unknown>).name).then((error) => respond(error ?? null));
+    return true;
   }
   if (request === 'stop') {
     void forgetWriteAllowances('the user pressed "withdraw" on the activity page').then(() => respond(true));
@@ -668,7 +674,7 @@ async function handle(request: Record<string, unknown>): Promise<unknown> {
   if (typeof session !== 'string' || typeof tool !== 'string') throw new Error('Malformed request');
 
   if (tool === 'status') {
-    const status: Status = { extension: chrome.runtime.getManifest().version, browser: navigator.userAgent, rules: rulesStatus() };
+    const status: Status = { extension: chrome.runtime.getManifest().version, browser: navigator.userAgent, rules: rulesStatus(), profile: await profileName(), rulesFile: usedRulesFile() };
     return status;
   }
   // A change to rules.json that is waiting for the user's approval is settled before anything else is judged.

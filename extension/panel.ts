@@ -4,7 +4,7 @@
 import type { LogEntry, LogReply } from '../shared/protocol.js';
 import type { Rules } from '../shared/rules.js';
 
-type State = { connected: boolean; rules: Rules; rulesStatus: string; writeUntil: Record<string, number>; log?: LogReply['log'] };
+type State = { connected: boolean; rules: Rules; rulesStatus: string; rulesFile: string; profile: string; writeUntil: Record<string, number>; log?: LogReply['log'] };
 
 const korean = navigator.language.startsWith('ko');
 const t = (ko: string, en: string) => (korean ? ko : en);
@@ -68,6 +68,18 @@ function show(state: State): void {
   if (state.log?.configProblem) problems.append(element('p', `config.json: ${state.log.configProblem}`, 'bad'));
   if (!state.connected) problems.append(element('p', t('터미널에서 npm run setup 을 실행한 뒤 확장을 새로고침하세요.', 'Run `npm run setup` in a terminal, then reload the extension.'), 'note'));
 
+  // The name of this Chrome profile. Not overwritten while the user is typing in it.
+  byId('profile-label').textContent = t('이 크롬 프로필의 이름', 'Name of this Chrome profile');
+  byId('profile-save').textContent = t('바꾸기', 'Rename');
+  const name = byId('profile') as HTMLInputElement;
+  if (document.activeElement !== name) name.value = state.profile;
+  if (byId('profile-note').className !== 'bad') {
+    byId('profile-note').textContent = t(
+      `크롬 프로필이 여럿일 때 에이전트가 이 이름으로 구분합니다. 영문 소문자, 숫자, - 만 쓸 수 있습니다. ~/.web-hands/rules.${state.profile}.json 파일을 만들면 이 프로필만 그 규칙을 씁니다.`,
+      `With more than one Chrome profile, the agent tells them apart by this name. Lowercase letters, digits and "-" only. If ~/.web-hands/rules.${state.profile}.json exists, this profile uses those rules and not rules.json.`,
+    );
+  }
+
   // Sites the agent may write to without asking, for now.
   byId('allowed-title').textContent = t('지금 쓰기가 허용된 사이트', 'Sites the agent may write to right now');
   const allowed = byId('allowed');
@@ -85,7 +97,7 @@ function show(state: State): void {
     allowed.append(stop);
   }
 
-  byId('rules-title').textContent = t('적용 중인 규칙', 'Rules in force');
+  byId('rules-title').textContent = `${t('적용 중인 규칙', 'Rules in force')} (${state.rulesFile})`;
   const rules = byId('rules');
   rules.replaceChildren(row(element('span', t('목록에 없는 사이트', 'sites not listed'), 'grow'), element('span', LEVEL[state.rules.default] ?? state.rules.default, 'note')));
   for (const [site, level] of Object.entries(state.rules.sites)) {
@@ -121,4 +133,11 @@ async function load(): Promise<void> {
   show(last);
 }
 byId('only-refused').addEventListener('change', () => last && show(last));
+byId('profile-save').addEventListener('click', async () => {
+  const error = (await chrome.runtime.sendMessage({ panel: 'rename', name: (byId('profile') as HTMLInputElement).value.trim() })) as string | null;
+  byId('profile-note').className = error ? 'bad' : 'note';
+  if (error) byId('profile-note').textContent = error;
+  (byId('profile') as HTMLInputElement).blur();
+  await load();
+});
 void load();

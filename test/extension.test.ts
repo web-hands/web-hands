@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { EXTENSION_ID, loadExtension } from './fake-chrome.js';
+import { until } from './helpers.js';
 
 const OPEN = { 'a.example': 'read', 'b.example': 'read', 'c.example': 'read' };
 
@@ -462,4 +463,55 @@ test('the activity page is told what is going on, and only the activity page', a
   // The page's one button: everything allowed "for 15 minutes" is withdrawn.
   assert.equal(await ask({ panel: 'stop' }, page), true);
   assert.deepEqual(session.writeUntil, {});
+});
+
+test('the profile has a name, which only the activity page can change, and the host hears it first', async () => {
+  const local: Record<string, unknown> = {};
+  const { sent, onMessage, withRules, result } = loadExtension(local);
+  await until(() => sent.length > 0, 'the first message to the host');
+  const made = sent[0].profile as string;
+  assert.match(made, /^profile-[0-9a-f]{4}$/, 'a made-up name until the user gives one, and it is the first thing sent');
+  assert.equal(local.profile, made, 'kept, so it is the same after a restart');
+  withRules({});
+  assert.equal(((await result('s', 'status')) as { profile: string }).profile, made);
+
+  const ask = (message: unknown, sender: unknown) => new Promise((resolve) => (onMessage.fire(message, sender, resolve), setTimeout(() => resolve('ignored'), 100)));
+  const panel = { id: EXTENSION_ID, url: `chrome-extension://${EXTENSION_ID}/panel.html` };
+  // A web page's content script, or another extension, cannot rename it.
+  assert.equal(await ask({ panel: 'rename', name: 'work' }, { id: EXTENSION_ID, url: 'https://evil.example/' }), 'ignored');
+  assert.equal(await ask({ panel: 'rename', name: 'work' }, { id: 'someoneelse', url: panel.url }), 'ignored');
+  // A name that could not be part of a file name is refused.
+  for (const bad of ['../x', 'Work', 'a b', '', 'x'.repeat(33), 42]) assert.match(String(await ask({ panel: 'rename', name: bad }, panel)), /A name is 1 to 32 characters/);
+  assert.equal(local.profile, made);
+  assert.equal(await ask({ panel: 'rename', name: 'work' }, panel), null);
+  assert.equal(local.profile, 'work');
+  assert.deepEqual(sent.at(-1), { profile: 'work' }, 'the host is told, since the name can select another rules file');
+  assert.equal(((await result('s', 'status')) as { profile: string }).profile, 'work');
+
+  // After a restart the stored name is used.
+  const again = loadExtension(local);
+  await until(() => again.sent.length > 0, 'the first message to the host');
+  assert.deepEqual(again.sent[0], { profile: 'work' });
+});
+
+test('a second profile does not inherit what the first was allowed: the shared rules file has to be approved there too', async () => {
+  const shared = '{"default":"ask","sites":{"shop.example":"write","news.example":"read","bank.example":"block"}}';
+  // The first profile approved this file long ago.
+  const first = loadExtension({ inForce: JSON.parse(shared) });
+  first.pushRules(shared, 'v1');
+  first.tabs.set(1, { id: 1, url: 'about:blank', title: '', active: false, status: 'complete' });
+  assert.equal(((await first.result('s', 'tab_open', { url: 'https://news.example/' })) as { url: string }).url, 'https://news.example/');
+
+  // A profile that has never seen it gets the same file from the host.
+  const second = loadExtension();
+  second.pushRules(shared, 'v1');
+  const { prompt } = await second.question();
+  assert.equal(prompt.kind, 'rules');
+  assert.deepEqual((prompt as { changes: { site: string; to: string }[] }).changes.map(({ site, to }) => `${site} → ${to}`).sort(), ['news.example → read', 'shop.example → write']);
+  // Until the user approves it in this profile, only what the file takes away is in force.
+  assert.deepEqual(second.local.inForce, { default: 'ask', sites: { 'shop.example': 'ask', 'news.example': 'ask', 'bank.example': 'block' } });
+  await second.answer('reject');
+  await until(() => second.events().some((event: any) => event.event === 'rules-raise'), 'the answer to be recorded');
+  assert.deepEqual(second.local.inForce, { default: 'ask', sites: { 'shop.example': 'ask', 'news.example': 'ask', 'bank.example': 'block' } });
+  assert.match(await second.refusal('s', 'tab_open', { url: 'https://bank.example/' }), /block/i);
 });

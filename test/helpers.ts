@@ -57,8 +57,10 @@ export async function startServer(dir: string) {
 }
 
 /** Starts the native host with `extension` playing the part of the Chrome extension. */
-export async function startHost(dir: string, extension: (request: ExtRequest) => unknown, siteOf: (request: ExtRequest) => string | undefined = () => undefined) {
+export async function startHost(dir: string, extension: (request: ExtRequest) => unknown, siteOf: (request: ExtRequest) => string | undefined = () => undefined, profile = 'main') {
   const child = run('host.mjs', dir);
+  /** The host's socket: one per host, named after its process. */
+  const socket = join(dir, 'hosts', `${child.pid}.sock`);
   /** Everything the host sent, in order: rules files as "rules", calls by their tool name. */
   const received: string[] = [];
   const rules: RulesPush['rules'][] = [];
@@ -86,6 +88,8 @@ export async function startHost(dir: string, extension: (request: ExtRequest) =>
       child.stdin!.write(frame(site === undefined ? reply : { ...reply, site }));
     }),
   );
-  await until(() => existsSync(join(dir, 'host.sock')), 'the host socket');
-  return { child, received, rules, files, logs, notify: (notice: ExtNotice) => void child.stdin!.write(frame(notice)) };
+  // The extension says which Chrome profile it is in before anything else; the host opens its socket only then.
+  child.stdin!.write(frame({ profile }));
+  await until(() => existsSync(socket), 'the host socket');
+  return { child, socket, received, rules, files, logs, notify: (notice: ExtNotice) => void child.stdin!.write(frame(notice)) };
 }

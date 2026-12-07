@@ -1,17 +1,22 @@
 // Native messaging host. Chrome starts it when the extension connects and stops it by closing stdin.
 // It relays calls from MCP servers (unix socket) to the extension (stdin/stdout) and writes the
 // activity log. stdout belongs to Chrome: never print to it.
-import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { frame, unframer } from '../shared/native.js';
-import { configPath, errorLogPath, logDir, rulesPath, socketPath } from '../shared/paths.js';
-import { isRecord, MAX_MESSAGE_BYTES, type ExtRequest, type FileReply, type LogEntry, type LogReply, type Reply, type RulesPush } from '../shared/protocol.js';
+import { configPath, errorLogPath, hostsDir, logDir, rulesPath, rulesPathFor } from '../shared/paths.js';
+import { isRecord, MAX_MESSAGE_BYTES, PROFILE_NAME, type Welcome, type ExtRequest, type FileReply, type LogEntry, type LogReply, type Reply, type RulesPush } from '../shared/protocol.js';
 
 type Pending = { socket: net.Socket; id: number; session: string; tool: string; detail: Record<string, unknown>; started: number };
 
 const pending = new Map<number, Pending>();
 let nextId = 0;
+
+// The Chrome profile this host serves, as the extension named it. Every profile with the extension
+// has a host of its own. Until the name arrives nothing is listening, because the name decides
+// which rules file calls are judged by.
+let profile: string | undefined;
 
 // Nobody can see this process's stderr, so failures go to a file that `npm run doctor` reads.
 function fail(message: string): never {
@@ -80,10 +85,10 @@ function log(entry: Record<string, unknown>): void {
   const now = new Date();
   const day = dayOf(now);
   prune(day);
-  appendFileSync(join(logDir, `${day}.jsonl`), JSON.stringify({ ts: now.toISOString(), ...entry }) + '\n');
+  appendFileSync(join(logDir, `${day}.jsonl`), JSON.stringify({ ts: now.toISOString(), ...(profile === undefined ? {} : { profile }), ...entry }) + '\n');
 }
 
-/** The newest lines of the log, oldest first, for the extension's activity page. Long values are cut short. */
+/** The newest lines of the log, oldest first, for the extension's activity page. Long values are cut short. Only this profile's lines: what was done in one profile is not shown in another. */
 function recentLog(id: unknown, limit: unknown): void {
   if (typeof id !== 'string') return;
   const wanted = typeof limit === 'number' && limit > 0 ? Math.min(limit, 500) : 200;
@@ -94,7 +99,7 @@ function recentLog(id: unknown, limit: unknown): void {
     for (const line of lines) {
       try {
         const entry: unknown = JSON.parse(line);
-        if (!isRecord(entry)) continue;
+        if (!isRecord(entry) || (entry.profile !== undefined && entry.profile !== profile)) continue;
         entries.push(Object.fromEntries(Object.entries(entry).map(([key, value]) => [key, typeof value === 'string' && value.length > 300 ? `${value.slice(0, 300)}…` : value])));
       } catch {
         // a line cut off by a crash: skip it
@@ -119,10 +124,16 @@ function recentLog(id: unknown, limit: unknown): void {
 
 let sentStamp: string | undefined;
 
-function rulesStamp(): string {
+/** The rules file this profile uses: its own (rules.<name>.json) if there is one, otherwise the shared rules.json. */
+function rulesFile(): string {
+  const own = profile === undefined ? undefined : rulesPathFor(profile);
+  return own !== undefined && existsSync(own) ? own : rulesPath;
+}
+
+function rulesStamp(file: string): string {
   try {
-    const { mtimeMs, size } = statSync(rulesPath);
-    return `${mtimeMs}:${size}`;
+    const { mtimeMs, size } = statSync(file);
+    return `${basename(file)}:${mtimeMs}:${size}`;
   } catch {
     return 'none';
   }
@@ -130,38 +141,41 @@ function rulesStamp(): string {
 
 /** Sends the rules file to the extension if it changed since the last time. Called at start and before every call. */
 function pushRules(): void {
-  const stamp = rulesStamp();
+  if (profile === undefined) return;
+  const file = rulesFile();
+  const stamp = rulesStamp(file);
   if (stamp === sentStamp) return;
   sentStamp = stamp;
   let text: string | null = null;
   if (stamp !== 'none') {
     try {
-      text = readFileSync(rulesPath, 'utf8');
+      text = readFileSync(file, 'utf8');
     } catch {
       text = ''; // unreadable: the extension treats it as an invalid file
     }
     if (Buffer.byteLength(text) > MAX_MESSAGE_BYTES / 2) text = '';
   }
-  const push: RulesPush = { rules: { text, stamp } };
+  const push: RulesPush = { rules: { text, stamp, file: basename(file) } };
   process.stdout.write(frame(push));
 }
 
 function saveRule(site: unknown, level: unknown): void {
+  const file = rulesFile();
   if (typeof site !== 'string' || !/^(\*\.)?[a-z0-9.\-\[\]:]{1,253}$/.test(site)) return;
   if (level !== 'block' && level !== 'read' && level !== 'write') return;
   let data: Record<string, unknown> = { default: 'ask', sites: {} };
   try {
-    data = JSON.parse(readFileSync(rulesPath, 'utf8'));
+    data = JSON.parse(readFileSync(file, 'utf8'));
   } catch (error) {
     // No file yet: start one. A file that is there but broken is the user's to fix; do not overwrite it.
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return log({ event: 'rules-not-saved', site, level, error: 'rules.json is not valid JSON' });
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return log({ event: 'rules-not-saved', site, level, error: `${basename(file)} is not valid JSON` });
   }
-  if (!isRecord(data)) return log({ event: 'rules-not-saved', site, level, error: 'rules.json is not an object' });
+  if (!isRecord(data)) return log({ event: 'rules-not-saved', site, level, error: `${basename(file)} is not an object` });
   data.sites = { ...(isRecord(data.sites) ? data.sites : {}), [site]: level };
   // Written beside the file and renamed over it, so a reader never sees half a file.
-  const draft = `${rulesPath}.${process.pid}.tmp`;
+  const draft = `${file}.${process.pid}.tmp`;
   writeFileSync(draft, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
-  renameSync(draft, rulesPath);
+  renameSync(draft, file);
   pushRules();
 }
 
@@ -242,6 +256,9 @@ function onClient(socket: net.Socket): void {
 
       if (message.type === 'hello' && typeof message.session === 'string' && /^[\w-]{1,64}$/.test(message.session)) {
         session = message.session;
+        // Answered every time, so a server can ask again and learn a new name.
+        const welcome: Welcome = { type: 'welcome', profile: profile! };
+        socket.write(JSON.stringify(welcome) + '\n');
       } else if (message.type === 'call' && typeof message.id === 'number' && typeof message.tool === 'string' && isRecord(message.args)) {
         if (session === undefined) {
           reply(socket, { type: 'result', id: message.id, ok: false, error: 'hello must come first' });
@@ -263,6 +280,8 @@ function onClient(socket: net.Socket): void {
 
 function onExtensionMessage(message: unknown): void {
   if (!isRecord(message)) return;
+  if (typeof message.profile === 'string') return named(message.profile);
+  if (profile === undefined) return; // nothing is acted on for a profile that has not said its name
   if (isRecord(message.save)) return saveRule(message.save.site, message.save.level);
   if (isRecord(message.file)) return describeFile(message.file.id, message.file.path);
   if (isRecord(message.log)) return recentLog(message.log.id, message.log.limit);
@@ -273,35 +292,33 @@ function onExtensionMessage(message: unknown): void {
   else finish(message.id, { ok: false, error: typeof message.error === 'string' ? message.error : 'Extension reported an error' }, site);
 }
 
+const socketPath = join(hostsDir, `${process.pid}.sock`);
+let listening = false;
+
 function shutdown(): never {
-  rmSync(socketPath, { force: true });
+  if (listening) rmSync(socketPath, { force: true });
   process.exit(0);
 }
 
-process.umask(0o077); // the folder, the socket and the logs are for this user only
-mkdirSync(logDir, { recursive: true });
-prune(dayOf(new Date()));
-
-function listen(): void {
-  rmSync(socketPath, { force: true }); // a file left over from a crash
+/** The extension says which profile it is in: at the start, and again if the user renames it. */
+function named(name: string): void {
+  // The name becomes part of a file path, so it is checked here and not taken on the extension's word.
+  if (!PROFILE_NAME.test(name)) return;
+  profile = name;
+  sentStamp = undefined; // another name may mean another rules file
+  pushRules();
+  if (listening) return;
+  listening = true;
+  rmSync(socketPath, { force: true }); // a file left by an earlier process that had this number
   // The umask already keeps other users out; this drops the leftover execute bit so the mode is exactly 0600.
   net.createServer(onClient).listen(socketPath, () => chmodSync(socketPath, 0o600));
-  pushRules(); // before any call can arrive
-  process.stdin.on('data', unframer(onExtensionMessage));
-  process.stdin.on('end', shutdown);
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
 }
 
-// If something answers on the socket, a host is already running. Right after the extension reloads
-// that is the previous host on its way out, so wait a moment before deciding it is a second profile.
-function start(attemptsLeft: number): void {
-  const probe = net.connect(socketPath);
-  probe.once('error', listen);
-  probe.once('connect', () => {
-    probe.destroy();
-    if (attemptsLeft === 0) fail('Another web-hands host is already running. Only one Chrome profile is supported.');
-    setTimeout(() => start(attemptsLeft - 1), 100);
-  });
-}
-start(10);
+process.umask(0o077); // the folder, the sockets and the logs are for this user only
+mkdirSync(logDir, { recursive: true });
+mkdirSync(hostsDir, { recursive: true });
+prune(dayOf(new Date()));
+process.stdin.on('data', unframer(onExtensionMessage));
+process.stdin.on('end', shutdown);
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

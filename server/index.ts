@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
 import type { Acted, PageSnapshot, PageText, Scroll, TabInfo } from '../shared/protocol.js';
-import { call } from './bridge.js';
+import { call, profiles } from './bridge.js';
 import { renderFind, renderSnapshot, renderText, untrusted } from './render.js';
 
 /** A fresh id for the untrusted-content markers of one response. */
@@ -20,7 +20,7 @@ async function answer(run: () => Promise<string>) {
 }
 
 const tabLine = (tab: TabInfo) =>
-  `tab ${tab.id}: ${tab.hidden ? `(not shown: ${tab.hidden})` : tab.title || '(no title)'} | ${tab.url}` +
+  `tab ${tab.id}${tab.profile === undefined ? '' : ` (profile ${tab.profile})`}: ${tab.hidden ? `(not shown: ${tab.hidden})` : tab.title || '(no title)'} | ${tab.url}` +
   (tab.dialog ? ` | a ${tab.dialog.type} dialog is open and says: ${JSON.stringify(tab.dialog.message)}` : '');
 const tab = z.number().int().describe('Tab id from tab_open or tabs_list');
 const readOnly = { readOnlyHint: true, openWorldHint: true };
@@ -31,13 +31,15 @@ function createServer(): McpServer {
   server.registerTool(
     'tabs_list',
     {
-      description: 'List the browser tabs this session opened. Tabs the user opened themselves are never listed and cannot be used.',
+      description: 'List the browser tabs this session opened. Tabs the user opened themselves are never listed and cannot be used. When more than one Chrome profile is connected, also says which profile each tab is in and which profiles there are.',
       annotations: { readOnlyHint: true },
     },
     () =>
       answer(async () => {
         const tabs = (await call('tabs_list')) as TabInfo[];
-        return tabs.length === 0 ? 'No tabs. Open one with tab_open.' : untrusted(tabs.map(tabLine).join('\n'), marker());
+        const connected = await profiles();
+        const which = connected.length > 1 ? `Connected Chrome profiles: ${connected.join(', ')}.\n` : '';
+        return which + (tabs.length === 0 ? 'No tabs. Open one with tab_open.' : untrusted(tabs.map(tabLine).join('\n'), marker()));
       }),
   );
 
@@ -46,13 +48,17 @@ function createServer(): McpServer {
     {
       description:
         "Open an http(s) URL in a new background tab of the user's Chrome and wait for it to load. Returns the tab id. " +
-        'The user decides which sites may be used: a site they have not decided about opens a question in Chrome and this call waits for the answer; a blocked site is refused.',
-      inputSchema: z.object({ url: z.string().describe('Absolute URL, e.g. https://example.com') }),
+        'The user decides which sites may be used: a site they have not decided about opens a question in Chrome and this call waits for the answer; a blocked site is refused. ' +
+        'If the user has web-hands in more than one Chrome profile, profile says which one to open the tab in; leave it out otherwise.',
+      inputSchema: z.object({
+        url: z.string().describe('Absolute URL, e.g. https://example.com'),
+        profile: z.string().optional().describe('Name of the Chrome profile, as the user said it or as tabs_list shows it. Needed only when more than one is connected. If the user did not say which, ask them.'),
+      }),
       annotations: { readOnlyHint: false, openWorldHint: true },
     },
-    ({ url }) =>
+    ({ url, profile }) =>
       answer(async () => {
-        const opened = (await call('tab_open', { url })) as TabInfo;
+        const opened = (await call('tab_open', profile === undefined ? { url } : { url, profile })) as TabInfo;
         return `Opened tab ${opened.id}.\n${untrusted(tabLine(opened), marker())}`;
       }),
   );

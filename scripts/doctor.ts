@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { configPath, errorLogPath } from '../shared/paths.js';
 import type { Status } from '../shared/protocol.js';
-import { call } from '../server/bridge.js';
+import { callEach } from '../server/bridge.js';
 import { builtExtension, builtHost, builtServer, extensionId, hostManifest, installedHost, launcher } from './lib.js';
 
 let failed = false;
@@ -57,9 +57,16 @@ if (settings !== undefined) {
 }
 
 try {
-  const status = (await call('status', {}, 5_000)) as Status;
-  check(true, `Extension answered (web-hands ${status.extension}, ${status.browser.match(/Chrome\/[\d.]+/)?.[0] ?? 'Chrome'})`, '');
-  check(status.rules === 'ok', 'Extension has the site rules', status.rules ?? 'The extension is older than this build. Reload it in chrome://extensions.');
+  // One answer per Chrome profile that has the extension.
+  const answers = await callEach('status', 5_000);
+  for (const { profile, result } of answers) {
+    const status = result as Status;
+    const where = answers.length > 1 ? ` in profile ${profile}` : '';
+    check(true, `Extension answered${where} (web-hands ${status.extension}, ${status.browser.match(/Chrome\/[\d.]+/)?.[0] ?? 'Chrome'}, profile name "${profile}")`, '');
+    check(status.rules === 'ok', `Extension${where} has the site rules (${status.rulesFile ?? 'rules.json'})`, status.rules ?? 'The extension is older than this build. Reload it in chrome://extensions.');
+  }
+  const names = answers.map(({ profile }) => profile);
+  check(new Set(names).size === names.length, 'Profile names are different from each other', 'Two Chrome profiles have the same name. Rename one on the page the web-hands toolbar icon opens.');
 } catch {
   check(
     false,

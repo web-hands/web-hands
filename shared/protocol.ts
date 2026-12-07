@@ -15,6 +15,11 @@ export type ClientMessage =
 
 /** Host → server. */
 export type Reply = { type: 'result'; id: number } & ({ ok: true; result: unknown } | { ok: false; error: string });
+/** Host → server, in answer to every hello: which Chrome profile this host serves. */
+export type Welcome = { type: 'welcome'; profile: string };
+
+/** What a Chrome profile may be called. It becomes part of a file name (rules.<name>.json). */
+export const PROFILE_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 /** Host → extension, over native messaging. */
 export type ExtRequest = { id: number; session: string; tool: string; args: Args };
@@ -30,10 +35,13 @@ export type ExtReply = { id: number; site?: string } & ({ ok: true; result: unkn
  * stamp that changes whenever the file is written. The host only carries the text; the extension
  * decides what it means and what is in force.
  */
-export type RulesPush = { rules: { text: string | null; stamp: string } };
+/** `file` is the name of the rules file this profile uses, for showing to the user. */
+export type RulesPush = { rules: { text: string | null; stamp: string; file?: string } };
 
 /** Extension → host, unasked. Only the extension can send these: the host never accepts them from the socket. */
 export type ExtNotice =
+  /** The name of the Chrome profile this extension runs in. Sent first, and again when the user renames it. */
+  | { profile: string }
   /** Write one site's level into rules.json: the user just chose it in a confirmation window. */
   | { save: { site: string; level: string } }
   /** Something for the activity log that is not a tool call: an answer to a question, a rules change. */
@@ -81,6 +89,8 @@ export type TabInfo = {
   title: string;
   url: string;
   hidden?: string;
+  /** Which Chrome profile the tab is in. Filled in by the server, and only when more than one profile is connected. */
+  profile?: string;
   /** A dialog (alert, confirm, prompt) is open on the tab and blocks its page. Its text comes from the page. */
   dialog?: { type: string; message: string };
 };
@@ -94,7 +104,7 @@ export type Acted = TabInfo & {
   /** For a dropdown: the option that was chosen. */
   chosen?: string;
 };
-export type Status = { extension: string; browser: string; rules: string };
+export type Status = { extension: string; browser: string; rules: string; profile?: string; rulesFile?: string };
 
 export function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === 'object' && x !== null && !Array.isArray(x);

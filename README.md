@@ -25,7 +25,7 @@ npm install
 npm run setup    # builds, installs the native host for your user, prints the remaining steps
 ```
 
-`npm run setup` writes to two places outside this folder: `~/.web-hands/` (the host, its launcher, your rules and settings, and the activity log) and Chrome's `NativeMessagingHosts` folder (one file that tells Chrome where the host is). It does not load the extension or change your Claude Code configuration. It prints how to do both, with the exact paths:
+`npm run setup` writes to two places outside this folder: `~/.web-hands/` (the host, its launcher, your rules and settings, the activity log, and a socket per connected Chrome profile) and Chrome's `NativeMessagingHosts` folder (one file that tells Chrome where the host is). It does not load the extension or change your Claude Code configuration. It prints how to do both, with the exact paths:
 
 1. **Load the extension.** Open `chrome://extensions`, turn on "Developer mode", click "Load unpacked" and choose the `dist/extension` folder (not `extension`). The ID on its card must match the one setup printed.
 2. **Register the MCP server.** `claude mcp add --scope user web-hands -- node /path/to/web-hands/dist/server/index.js`
@@ -67,6 +67,18 @@ The extension asks for access to all sites, the debugger, and native messaging. 
 - The agent can edit this file, and you can ask it to. A change that gives more permission anywhere does nothing until you approve it in a window Chrome opens. The window appears the next time the agent uses a web-hands tool, not at the moment the file is saved. A change that takes permission away applies immediately.
 - A file that is not valid is ignored whole, and the rules that were in force stay. `npm run doctor` says what is wrong with it.
 - Only `http` and `https` pages can ever be used. Local files, `chrome://` pages and the Chrome Web Store are blocked whatever the rules say.
+
+## More than one Chrome profile
+
+If you keep separate Chrome profiles (personal, work), load the extension in each one you want the agent to reach. Each connects on its own.
+
+- **Names.** Every profile has a name, shown at the top of the page the web-hands toolbar icon opens, where you can change it (lowercase letters, digits and `-`). Until you do, it is a made-up one like `profile-7f3a`.
+- **Choosing.** With one profile connected, nothing changes. With more, the agent has to say which profile a new tab opens in, and is told to ask you if you did not say. So say it: "open it in my work profile".
+- **Rules.** Every profile reads `rules.json`, unless a file named after the profile exists (`rules.work.json`): then that profile uses that file and nothing else. To keep the agent out of a profile altogether, give it `{"default": "block", "sites": {}}`.
+- **Approval is per profile.** What you approved in one profile is not approved in another: a profile that shares `rules.json` asks you, in its own window, before any of the file's permissions apply there. The other side of sharing a file: an answer you give in one profile shows up as a change to approve in the other, and a block applies in both at once.
+- **Activity.** The activity page shows what was done in that profile only. The log files record the profile name on every line.
+
+The agent picks the profile it asks for; what it may do there is decided by that profile's rules, as everywhere else.
 
 ## Writing
 
