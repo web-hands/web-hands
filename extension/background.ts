@@ -166,12 +166,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // A tab opened by one of the agent's tabs (a link that opens a new tab, a pop-up) joins the same
 // session, so the agent can follow where its own click led. The rules apply to it like any tab.
+// Chrome says which tab the navigation came from. (A new tab's "opener" is not that: it is the
+// tab the user happens to be looking at, which is never the agent's background tab.)
 const newlyOpened = new Map<string, number[]>();
-chrome.tabs.onCreated.addListener((tab) => {
-  const { id, openerTabId } = tab;
-  if (id === undefined || openerTabId === undefined) return;
+chrome.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId: id }) => {
   void withOwners((owners) => {
-    const session = owners[openerTabId];
+    const session = owners[sourceTabId];
     if (session === undefined) return undefined;
     owners[id] = session;
     newlyOpened.set(session, [...(newlyOpened.get(session) ?? []), id]);

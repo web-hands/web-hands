@@ -155,7 +155,6 @@ export function loadExtension(local: Record<string, unknown> = {}) {
         return groupId;
       },
       onRemoved: event(),
-      onCreated: onTabCreated,
     },
     tabGroups: { update: async () => {} },
     debugger: {
@@ -174,7 +173,7 @@ export function loadExtension(local: Record<string, unknown> = {}) {
           if (page.clickAsksForFile) onDebugEvent.fire({ tabId }, 'Page.fileChooserOpened', { frameId: page.clickAsksForFile, mode: 'selectSingle', backendNodeId: 77 });
           if (page.clickOpensTab !== undefined) {
             tabs.set(page.clickOpensTab, { id: page.clickOpensTab, url: 'https://shop.example/popup', title: 'Popup', active: false, status: 'complete' });
-            onTabCreated.fire({ id: page.clickOpensTab, openerTabId: tabId });
+            onTabCreated.fire({ sourceTabId: tabId, tabId: page.clickOpensTab });
           }
           if (page.clickOpensDialog) {
             onDebugEvent.fire({ tabId }, 'Page.javascriptDialogOpening', page.clickOpensDialog);
@@ -193,7 +192,7 @@ export function loadExtension(local: Record<string, unknown> = {}) {
       onDetach,
       onEvent: onDebugEvent,
     },
-    webNavigation: { getAllFrames: async ({ tabId }: { tabId: number }) => framesOf(tabId) },
+    webNavigation: { getAllFrames: async ({ tabId }: { tabId: number }) => framesOf(tabId), onCreatedNavigationTarget: onTabCreated },
     scripting: {
       // Stands in for the content scripts: each document that was targeted answers.
       executeScript: async (injection: any) => {

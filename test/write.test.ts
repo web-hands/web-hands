@@ -327,7 +327,7 @@ test('the debugger is only ever sent the commands on the list', async () => {
     'Page.javascriptDialogOpening', // event
     'Page.setInterceptFileChooserDialog',
   ]);
-  assert.doesNotMatch(bundle, /Runtime\.|Network\.|Fetch\.|Storage\.getCookies|Target\./, 'nothing that runs script in a page, or reads its traffic or cookies');
+  assert.doesNotMatch(bundle, /\bRuntime\.|\bNetwork\.|\bFetch\.|Storage\.getCookies|\bTarget\./, 'nothing that runs script in a page, or reads its traffic or cookies');
 
   const { commands, startTool, answer } = await open({});
   const call = startTool('session-a', 'page_click', { tab: 100, ref: 'e1' });
@@ -487,8 +487,7 @@ test('a tab the user opens, or one opened from a tab that is not the agent\'s, i
   const { tabs, onTabCreated, result } = await open({});
   tabs.set(50, { id: 50, url: 'https://shop.example/user', title: 'User', active: true, status: 'complete' });
   tabs.set(51, { id: 51, url: 'https://shop.example/from-user', title: 'From user', active: true, status: 'complete' });
-  onTabCreated.fire({ id: 50 }); // no opener
-  onTabCreated.fire({ id: 51, openerTabId: 50 }); // opened from the user's own tab
+  onTabCreated.fire({ sourceTabId: 50, tabId: 51 }); // opened from the user's own tab
   await sleep(20);
   assert.deepEqual((await result('session-a', 'tabs_list')).map((tab: { id: number }) => tab.id), [100]);
 });
