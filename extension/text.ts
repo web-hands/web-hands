@@ -70,7 +70,7 @@ function tidy(text: string): string {
     .replace(/\[\s+/g, '[')
     .replace(/\s+\]/g, ']')
     .replace(/ \[\]/g, '') // a button with no words (an icon)
-    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/(\S)[ \t]{2,}/g, '$1 ') // runs of spaces inside a line; the indentation of nested items stays
     .replace(/\n{3,}/g, '\n\n')
     .replace(/^(\s*- .*)\n\n(?=\s*- )/gm, '$1\n') // keep list items on consecutive lines
     .trim();

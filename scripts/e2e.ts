@@ -126,10 +126,10 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   has(visible, 'text "그림자 안의 문단"', 'a paragraph inside a shadow root');
   has(visible, /button "그림자 안의 버튼" \[e\d+\]/, 'a button inside a shadow root gets a ref');
   has(visible, 'text "카드 안에 끼운 글"', 'and so is what the page put inside the custom element');
-  has(visible, /text "그림자 안의 문단"\n- button "그림자 안의 버튼" \[e\d+\]\n- text "카드 안에 끼운 글"/, 'in the order it is drawn: the slot comes after the button');
+  has(visible, /text "그림자 안의 문단" \[e\d+\]\n- button "그림자 안의 버튼" \[e\d+\]\n- text "카드 안에 끼운 글"/, 'in the order it is drawn: the slot comes after the button');
   has(visible, /button "추천 77" \[e\d+\]/, 'a button whose label is drawn in a shadow root is named by it');
   has(visible, /button "상자 없는 칸 안의 버튼" \[e\d+\]/, 'what is inside a wrapper with display: contents is read');
-  has(visible, /button "좋아요" \[e\d+\]\n- text "2\.7천"\n- button "싫어요" \[e\d+\]/, 'a focusable row of buttons is walked into, not listed as one thing');
+  has(visible, /button "좋아요" \[e\d+\]\n- text "2\.7천" \[e\d+\]\n- button "싫어요" \[e\d+\]/, 'a focusable row of buttons is walked into, not listed as one thing');
   has(visible, /checkbox "☑ 품절제외" checked \[e\d+\]/, 'a styled checkbox whose real input is hidden is listed through its label, with its state');
   has(visible, /checkbox "☐ 무료배송" \[e\d+\]/, 'and one whose input is merely invisible');
   has(visible, 'text "일반 글자"', 'ordinary text next to them is still read');
@@ -142,14 +142,14 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   has(visible, 'There is more below.', 'says there is more below');
 
   console.log('\nframes');
-  has(visible, new RegExp(`iframe "같은 출처 프레임" ${originA}/frame\\.html\\n  - text "프레임 안의 글"\\n  - button "프레임 버튼" \\[f\\d+e\\d+\\]`), 'same-origin frame is placed under its iframe');
-  has(visible, new RegExp(`iframe "다른 출처 프레임" ${originB}/frame\\.html\\?nested\\n  - text "프레임 안의 글"\\n  - button "프레임 버튼" \\[f\\d+e\\d+\\]\\n  - iframe ${originA}/leaf\\.html\\n    - button "가장 안쪽 버튼" \\[f\\d+e\\d+\\]`), 'cross-origin frame and the frame nested in it');
+  has(visible, new RegExp(`iframe "같은 출처 프레임" ${originA}/frame\\.html\\n  - text "프레임 안의 글" \\[f\\d+e\\d+\\]\\n  - button "프레임 버튼" \\[f\\d+e\\d+\\]`), 'same-origin frame is placed under its iframe');
+  has(visible, new RegExp(`iframe "다른 출처 프레임" ${originB}/frame\\.html\\?nested\\n  - text "프레임 안의 글" \\[f\\d+e\\d+\\]\\n  - button "프레임 버튼" \\[f\\d+e\\d+\\]\\n  - iframe ${originA}/leaf\\.html\\n    - button "가장 안쪽 버튼" \\[f\\d+e\\d+\\]`), 'cross-origin frame and the frame nested in it');
   lacks(visible, 'position on the page unknown', 'every frame was placed');
   has(visible, 'iframe "차단된 프레임"\n', 'the iframe of a blocked site is listed, with nothing under it');
   lacks(visible, 'BLOCKED-SITE-TEXT', 'and its content is not read');
   has(visible, "Frames from these sites were left out because the user's rules do not allow reading them: blocked.localhost.", 'the output says which site was left out');
   const frameRefs = [...visible.matchAll(/\[(f\d+e\d+)\]/g)].map((match) => match[1]);
-  check(new Set(frameRefs).size === 3, 'refs in different frames do not collide', frameRefs.join(' '));
+  check(frameRefs.length === 5 && new Set(frameRefs).size === 5, 'refs in different frames do not collide', frameRefs.join(' '));
 
   console.log('\nuntrusted-content markers');
   const marker = /^\[untrusted page content ([0-9a-f]{12}) begins/.exec(visible)?.[1] ?? 'MISSING';
@@ -283,7 +283,7 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   // An editor that draws its own text: click the words, then type into the field that got the cursor.
   await mcp.tool('page_click', { tab, ref: refOf(page, 'text "여기를 눌러 쓰기"') });
   page = await see();
-  has(page, /click #canvas trusted=true/, 'plain text can be clicked, through to the box behind it');
+  has(page, '캔버스 내용: (커서 있음)', 'plain text that lets the pointer through can be clicked: the box behind it gets the click');
   const hiddenField = refOf(page, 'textbox ""[^\\n]*focused');
   check(hiddenField !== undefined, 'the hidden field that took the cursor is listed and marked focused', page);
   const typedBlind = await mcp.tool('page_type', { tab, ref: hiddenField, text: '캔버스에 쓴 글' });
