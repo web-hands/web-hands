@@ -160,6 +160,24 @@ test('two Chrome profiles: each has a host, a tab opens in the one that is named
   assert.doesNotMatch(text(await server.tool('tabs_list')), /profile/i);
 });
 
+test('calls that arrive together as a server\'s first calls all find Chrome', { timeout: 20_000 }, async (t) => {
+  const dir = tempDir();
+  const personal = await startHost(dir, fakeExtension(1), undefined, 'personal');
+  const work = await startHost(dir, fakeExtension(100), undefined, 'work');
+  const server = await startServer(dir);
+  t.after(() => [personal.child, work.child, server.child].forEach((child) => child.kill()));
+  const began = Date.now();
+  const [one, two, list] = await Promise.all([
+    server.tool('tab_open', { url: 'https://example.com/a', profile: 'personal' }),
+    server.tool('tab_open', { url: 'https://example.com/b', profile: 'work' }),
+    server.tool('tabs_list'),
+  ]);
+  assert.match(text(one), /Opened tab 1\./);
+  assert.match(text(two), /Opened tab 100\./);
+  assert.equal(list.isError, undefined, text(list));
+  assert.ok(Date.now() - began < 1500, 'and none of them waited out a timer');
+});
+
 test('a profile with a rules file of its own uses that file and no other', { timeout: 20_000 }, async (t) => {
   const dir = tempDir();
   writeFileSync(join(dir, 'rules.json'), '{"default":"ask","sites":{"shared.example":"write"}}');

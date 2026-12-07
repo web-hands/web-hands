@@ -14,7 +14,7 @@ export const NOT_CONNECTED =
 // One id per server process, so the extension can tell sessions apart and keep their tabs separate.
 const session = randomUUID();
 
-type Host = { path: string; socket: net.Socket; profile: string; named?: () => void };
+type Host = { path: string; socket: net.Socket; profile: string; named: (() => void)[] };
 
 const hosts = new Map<string, Host>(); // by socket path
 const pending = new Map<number, { host: Host; resolve: (value: unknown) => void; reject: (error: Error) => void }>();
@@ -28,7 +28,7 @@ const write = (host: Host, message: ClientMessage) => host.socket.write(JSON.str
 function greet(host: Host): Promise<boolean> {
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), 2000);
-    host.named = () => (clearTimeout(timer), resolve(true));
+    host.named.push(() => (clearTimeout(timer), resolve(true)));
     write(host, { type: 'hello', session });
   });
 }
@@ -36,13 +36,13 @@ function greet(host: Host): Promise<boolean> {
 function open(path: string): Promise<Host | undefined> {
   return new Promise((resolve) => {
     const socket = net.connect(path);
-    const host: Host = { path, socket, profile: '' };
+    const host: Host = { path, socket, profile: '', named: [] };
     let buf = '';
     socket.unref(); // an idle connection must not keep the server alive after Claude Code closes it
     socket.setEncoding('utf8');
     socket.once('connect', () => {
-      hosts.set(path, host);
-      void greet(host).then((ok) => (ok ? resolve(host) : (socket.destroy(), resolve(undefined))));
+      // Counted as connected only once it has said which profile it serves.
+      void greet(host).then((ok) => (ok ? (hosts.set(path, host), resolve(host)) : (socket.destroy(), resolve(undefined))));
     });
     socket.on('data', (chunk: string) => {
       buf += chunk;
@@ -51,7 +51,7 @@ function open(path: string): Promise<Host | undefined> {
         buf = buf.slice(end + 1);
         if (message.type === 'welcome') {
           host.profile = String(message.profile);
-          host.named?.();
+          for (const waiting of host.named.splice(0)) waiting();
           continue;
         }
         const call = pending.get(message.id);
@@ -66,7 +66,7 @@ function open(path: string): Promise<Host | undefined> {
       if (error.code === 'ECONNREFUSED') rmSync(path, { force: true });
     }); // 'close' follows and does the rest
     socket.on('close', () => {
-      hosts.delete(path);
+      if (hosts.get(path) === host) hosts.delete(path);
       for (const [tab, owner] of tabs) if (owner === host) tabs.delete(tab);
       for (const [id, call] of pending) {
         if (call.host !== host) continue;
@@ -78,8 +78,14 @@ function open(path: string): Promise<Host | undefined> {
   });
 }
 
-/** Every host that is running now, each with the current name of its profile. */
-async function connected(): Promise<Host[]> {
+/** Every host that is running now, each with the current name of its profile. Calls that arrive together share one look. */
+let looking: Promise<Host[]> | undefined;
+function connected(): Promise<Host[]> {
+  looking ??= look().finally(() => (looking = undefined));
+  return looking;
+}
+
+async function look(): Promise<Host[]> {
   let found: string[] = [];
   try {
     found = readdirSync(hostsDir).filter((name) => name.endsWith('.sock')).map((name) => join(hostsDir, name));
@@ -88,7 +94,7 @@ async function connected(): Promise<Host[]> {
   }
   // A profile can be renamed while its host runs, so the hosts already connected are asked again.
   await Promise.all(found.map((path) => (hosts.has(path) ? greet(hosts.get(path)!) : open(path))));
-  return [...hosts.values()].filter((host) => host.profile !== '').sort((a, b) => a.profile.localeCompare(b.profile));
+  return [...hosts.values()].sort((a, b) => a.profile.localeCompare(b.profile));
 }
 
 function send(host: Host, tool: string, args: Args, timeoutMs: number): Promise<unknown> {
