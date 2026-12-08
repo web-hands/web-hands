@@ -59,8 +59,8 @@ The extension asks for access to all sites, the debugger, and native messaging. 
 | `block` | Nothing. The site is not opened and its pages and frames are not read. |
 | `ask` | Not decided. Chrome asks you the first time, and your answer is saved here. |
 | `read` | Open and read. |
-| `write` | Also click, type and upload. Before the first action Chrome asks you: refuse, allow once, or allow for 15 minutes on that site. |
-| `auto` | The same without asking. This level cannot be chosen in a window: you have to write it into the file yourself, and approve the change. |
+| `write` | Also click, type and upload. Before the first action Chrome asks you: refuse, allow once, allow for 15 minutes on that site, or always allow. |
+| `auto` | Click and type without asking. "Always allow" in that window sets it for the one site; written into the file by hand, it needs your approval like any raise. Uploads are still asked about. |
 
 - `*.example.org` covers every subdomain of example.org, but not example.org itself.
 - `default` applies to sites that are not listed. It can be `block`, `ask` or `read`.
@@ -82,8 +82,11 @@ The agent picks the profile it asks for; what it may do there is decided by that
 
 ## Writing
 
-- **You confirm.** On a `write` site the window names the site and the action ("Click: button \"Send\"", "Type 12 characters in: textbox \"Title\""). What is typed is not shown, only how much. "Allow for 15 minutes" covers that one site; it ends when the browser closes, when the rule is lowered, or when you press Cancel on Chrome's debugging bar.
-- **Uploads are asked about every time**, on every site and at every level, with the file's real path shown (symbolic links followed) and a warning for hidden files. That path is the file that is sent.
+- **You confirm.** On a `write` site the window names the site and the action ("Click: button \"Send\"", "Type 12 characters in: textbox \"Title\""). What is typed is not shown, only how much. "Allow for 15 minutes" covers that one site; it ends when the browser closes, when the rule is lowered, or when you press Cancel on Chrome's debugging bar. "Always allow" saves the site as `auto` in the rules file.
+- **Uploads are asked about separately**, on every site and at every level, with the file's real path shown (symbolic links followed) and a warning for hidden files. That path is the file that is sent. You can allow the file only, or its folder for that site, for 15 minutes or always: files directly in that folder then go to that site without a question. Folders inside it, other sites, and hidden files and folders are still asked about, every time. The allowed folders are kept in the extension, per Chrome profile, not in a file the agent can edit.
+- **Stop.** Cancel on Chrome's debugging bar, or "Withdraw all" on the activity page, ends every 15-minute allowance, and makes `auto` sites and always-allowed folders ask again until you allow each one again or restart Chrome.
+- **Several lines in one call.** Line breaks in typed text are pressed as Enter, so a whole text goes in at once. In a one-line field, where Enter sends the form, such text is refused.
+- **Closing a tab with unsaved work.** If the page asks whether it may be left, the tab stays open and the agent is told; leaving counts as a write.
 - **Frames.** To act on an element inside a frame, writing must be allowed on the frame's site and on the site of the page around it.
 - **Real input.** Clicks and keys are sent as real input events through Chrome's debugger, which is why Chrome shows a "started debugging this browser" bar while the agent writes. It goes away about 20 seconds after the last action. web-hands sends the debugger a short fixed list of commands (mouse, keys, text, screenshot, set a file, answer a dialog) and none that run script in a page.
 - **A click goes to whatever is at that spot.** If another element covers the target, the click is refused. Text is typed only after the cursor is confirmed to be in the field.
@@ -96,7 +99,7 @@ The agent picks the profile it asks for; what it may do there is decided by that
 
 Click the web-hands icon in Chrome's toolbar. The page that opens shows:
 
-- the sites the agent may write to right now and for how much longer, with a button that withdraws all of it;
+- what the agent may do without asking: sites and upload folders allowed for 15 minutes or always, with a button to undo each lasting one and one that withdraws everything;
 - the rules in force (which can differ from `rules.json` while a change waits for your approval);
 - recent activity, newest first: every tool call, every refusal, every question you were asked and what you answered. Tick "refused only" to see just what was stopped.
 
@@ -113,12 +116,13 @@ The same record is kept as text in `~/.web-hands/log/`, one file per day. Nothin
 **It stops**
 
 - an agent that was fooled by instructions hidden in a page from opening or operating a site you did not allow;
-- writing or uploading without your confirmation;
+- writing or uploading that you did not allow: each is confirmed, unless you allowed that site or that folder beforehand;
 - opening files on your Mac in the browser to read them;
 - the agent editing the rules file to give itself more permission.
 
 **It does not stop**
 
+- **What you allowed for good.** On a site you set to always allow, and for a folder you always allow uploads from, there is no question. An agent fooled by a page acts on that site, or sends a file from that folder to that site, without one. Give these only where you would accept that. The folder is a boundary only against an agent that cannot write files: one that can (Claude Code can) is able to copy any file into an allowed folder first, under any name.
 - **Other programs on your account.** An agent with terminal access, or any program running as you, can touch web-hands' code or its socket directly. An extension loaded from a folder can have its files changed. An install from the Chrome Web Store, where Chrome protects the files, is planned.
 - **Information moving between sites you allowed.** If the agent reads something on site A and types it into site B where writing is allowed, the rules cannot tell. The confirmation before writing is the defence.
 - **Leaks through the address.** Opening or navigating to a URL can carry content in the address, and on a site you allowed for reading it happens without a question. That site's server receives it. A site the agent has not been to asks first, so the defence is not to allow reading broadly on sites you do not trust. The log keeps the full address of every move.

@@ -20,6 +20,9 @@ const ALLOWED = new Set([
 const IDLE_MS = 20_000;
 
 const attached = new Map<number, { ready: Promise<void>; timer: ReturnType<typeof setTimeout> }>();
+const used = new Set<number>();
+/** Whether the debugger has ever been attached to this tab: only then can the agent have typed or clicked there. */
+export const wasUsedOn = (tabId: number): boolean => used.has(tabId);
 
 function forget(tabId: number): void {
   const entry = attached.get(tabId);
@@ -55,6 +58,7 @@ function attach(tabId: number): Promise<void> {
     .then(() => command('Page.setInterceptFileChooserDialog', { enabled: true }))
     .then(() => {});
   attached.set(tabId, { ready, timer: idle() });
+  used.add(tabId);
   ready.catch(() => attached.delete(tabId));
   return ready;
 }
@@ -133,6 +137,9 @@ export async function chooserSince(tabId: number, since: number, ms: number): Pr
 }
 
 let userStopped: () => void = () => {};
+let stops = 0;
+/** How many times the user has pressed "Cancel". A call that sends more than one thing compares it as it goes, and stops. */
+export const stopCount = (): number => stops;
 /** Called when the user presses "Cancel" on Chrome's debugging bar: they want the agent to stop. */
 export function onUserStop(stopped: () => void): void {
   userStopped = stopped;
@@ -141,5 +148,7 @@ export function onUserStop(stopped: () => void): void {
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
   forget(source.tabId);
-  if (reason === 'canceled_by_user') userStopped();
+  if (reason !== 'canceled_by_user') return;
+  stops++;
+  userStopped();
 });

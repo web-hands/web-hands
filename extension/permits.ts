@@ -186,16 +186,32 @@ export async function permit(url: unknown): Promise<void> {
 const WRITE_FOR_MS = 15 * 60_000;
 
 // Kept in session storage: gone when the browser closes, and never readable from a page.
-async function writeUntil(): Promise<Record<string, number>> {
-  const stored = (await chrome.storage.session.get('writeUntil')).writeUntil;
+async function until(name: 'writeUntil' | 'uploadUntil'): Promise<Record<string, number>> {
+  const stored = (await chrome.storage.session.get(name))[name];
   return typeof stored === 'object' && stored !== null ? (stored as Record<string, number>) : {};
 }
 
-/** Every "allow for 15 minutes" is withdrawn: the next write on any site asks again. */
-export async function forgetWriteAllowances(why: string): Promise<void> {
-  await chrome.storage.session.set({ writeUntil: {} });
+// The stop button. "Allow for 15 minutes" is simply forgotten. What the user allowed for good (a
+// site at `auto`, a folder that may be uploaded from) stays written down but asks again, each one
+// until the user allows it once more or the browser is restarted: `stopped` lists the ones allowed
+// again since.
+async function standing(key: string): Promise<boolean> {
+  const again = (await chrome.storage.session.get('stopped')).stopped;
+  return !Array.isArray(again) || again.includes(key);
+}
+
+async function allowAgain(key: string): Promise<void> {
+  const again = (await chrome.storage.session.get('stopped')).stopped;
+  if (Array.isArray(again) && !again.includes(key)) await chrome.storage.session.set({ stopped: [...again, key] });
+}
+
+/** The user said stop: every allowance is withdrawn, and the next write or upload on any site asks again. */
+export async function withdrawAllowances(why: string): Promise<void> {
+  await chrome.storage.session.set({ writeUntil: {}, uploadUntil: {}, stopped: [] });
   notify({ event: { event: 'write-allowances-cleared', why } });
 }
+
+const readOnly = (host: string) => new Error(`${host} is read-only under the user's rules: clicking, typing and uploading are not allowed there. Do not look for another way to do it.`);
 
 /**
  * Resolves if the agent may change something on the sites of these URLs (the page's own, and the
@@ -205,33 +221,71 @@ export async function forgetWriteAllowances(why: string): Promise<void> {
  */
 export async function permitWrite(urls: unknown[], action: string): Promise<void> {
   for (const host of await writable(urls)) {
-    if (((await writeUntil())[host] ?? 0) > Date.now()) continue;
+    if (((await until('writeUntil'))[host] ?? 0) > Date.now()) continue;
     const answer = await ask({ kind: 'write', host, action: action.slice(0, 300) });
     notify({ event: { event: 'write-question', site: host, answer: answer ?? 'no answer' } });
-    if (answer === 'allow') await chrome.storage.session.set({ writeUntil: { ...(await writeUntil()), [host]: Date.now() + WRITE_FOR_MS } });
-    else if (answer === 'deny') throw new Error(`The user refused this action on ${host}. Do not try again unless the user asks you to.`);
-    else if (answer !== 'once') throw new Error(`The user did not allow this action on ${host}: the question in Chrome was closed or not answered. Do not try again unless the user asks you to.`);
+    if (answer === 'deny') throw new Error(`The user refused this action on ${host}. Do not try again unless the user asks you to.`);
+    if (answer !== 'once' && answer !== 'allow' && answer !== 'always') throw new Error(`The user did not allow this action on ${host}: the question in Chrome was closed or not answered. Do not try again unless the user asks you to.`);
+    // The rules may have been lowered while the window was open. The answer was about a site open to writing.
+    const rules = await rulesInForce();
+    const level = levelFor(rules, host);
+    if (level !== 'write' && level !== 'auto') throw readOnly(host);
+    if (answer === 'allow') await chrome.storage.session.set({ writeUntil: { ...(await until('writeUntil')), [host]: Date.now() + WRITE_FOR_MS } });
+    if (answer === 'always') {
+      // "Always" is the `auto` level, for this one site, saved in the rules file like a first-visit answer.
+      if (level === 'write') {
+        await setInForce({ default: rules.default, sites: { ...rules.sites, [host]: 'auto' } });
+        notify({ save: { site: host, level: 'auto' } });
+      }
+      await allowAgain(`write\n${host}`);
+    }
   }
 }
 
-/** Checks that every one of these URLs is on a site open to writing. Returns the sites, and which of them ask before each action. */
+/** Checks that every one of these URLs is on a site open to writing. Returns the sites that ask before each action. */
 async function writable(urls: unknown[]): Promise<Set<string>> {
   const asking = new Set<string>();
   for (const url of urls) {
     const { host, level } = await levelOf(url);
     if (!received || host === undefined) throw new Error('Blocked: not a page the rules allow.');
-    if (level === 'auto') continue;
-    if (level !== 'write') throw new Error(`${host} is read-only under the user's rules: clicking, typing and uploading are not allowed there. Do not look for another way to do it.`);
+    if (level === 'auto' && (await standing(`write\n${host}`))) continue;
+    if (level !== 'write' && level !== 'auto') throw readOnly(host);
     asking.add(host);
   }
   return asking;
 }
 
+/** The activity page turns a site the agent writes to without asking back into one that asks. */
+export async function askBeforeWriting(site: unknown): Promise<void> {
+  const rules = await rulesInForce();
+  if (typeof site !== 'string' || rules.sites[site] !== 'auto') return;
+  await setInForce({ default: rules.default, sites: { ...rules.sites, [site]: 'write' } });
+  notify({ save: { site, level: 'write' } });
+}
+
+// ---- Uploading -------------------------------------------------------------------------------------
+
+/** A folder the user allowed files to be uploaded from, to one site, without a question each time. */
+export type UploadFolder = { site: string; folder: string };
+const folderKey = ({ site, folder }: UploadFolder) => `upload\n${site}\n${folder}`;
+
+// Kept in the extension's own storage, per Chrome profile, where the agent cannot write.
+async function uploadFolders(): Promise<UploadFolder[]> {
+  const stored = (await chrome.storage.local.get('uploadFolders')).uploadFolders;
+  return Array.isArray(stored) ? stored.filter((entry): entry is UploadFolder => typeof entry?.site === 'string' && typeof entry?.folder === 'string') : [];
+}
+
+/** The activity page takes a folder off the list. */
+export async function forgetUploadFolder(site: unknown, folder: unknown): Promise<void> {
+  await chrome.storage.local.set({ uploadFolders: (await uploadFolders()).filter((entry) => entry.site !== site || entry.folder !== folder) });
+}
+
 /**
  * Resolves if the agent may put this file into a page on these sites. The sites must be open to
- * writing, and then the user is asked every single time, whatever the site's level and whatever
- * they allowed earlier: a file leaving the computer is not something to wave through for 15
- * minutes. The window shows the file's real path, which is also what is returned and uploaded.
+ * writing, and then the user is asked, whatever the site's level: a file leaving the computer is
+ * not covered by permission to click and type. The window shows the file's real path, which is
+ * also what is returned and uploaded. The user can allow the file's folder for that site, for 15
+ * minutes or for good; a hidden file or folder is asked about every time regardless.
  */
 export async function permitUpload(urls: unknown[], action: string, describe: () => Promise<FileInfo>): Promise<FileInfo> {
   // The sites are checked before the file is looked at: on a site where uploading is not allowed
@@ -241,21 +295,56 @@ export async function permitUpload(urls: unknown[], action: string, describe: ()
   const host = hostOf(urls.at(-1)) ?? '';
   // A name starting with a dot is how keys, tokens and settings are usually stored.
   const hidden = file.path.split('/').some((part) => part.startsWith('.') && part.length > 1);
-  const answer = await ask({ kind: 'upload', host, action: action.slice(0, 300), path: file.path, size: file.size, hidden });
+  // The folder the real file is in, and only that one: not the folders inside it.
+  const from: UploadFolder = { site: host, folder: file.path.slice(0, file.path.lastIndexOf('/')) || '/' };
+  const key = folderKey(from);
+  if (!hidden) {
+    const forNow = ((await until('uploadUntil'))[key] ?? 0) > Date.now();
+    const forGood = !forNow && (await uploadFolders()).some((entry) => folderKey(entry) === key) && (await standing(key));
+    if (forNow || forGood) {
+      notify({ event: { event: 'upload-allowed', site: host, path: file.path, by: forNow ? '15 minutes' : 'always' } });
+      return file;
+    }
+  }
+  const answer = await ask({ kind: 'upload', host, action: action.slice(0, 300), path: file.path, size: file.size, hidden, folder: from.folder });
   notify({ event: { event: 'upload-question', site: host, path: file.path, answer: answer ?? 'no answer' } });
-  if (answer === 'allow') return file;
-  throw new Error(
-    answer === 'deny'
-      ? `The user refused to upload that file to ${host}. Do not try again unless the user asks you to.`
-      : `The user did not allow the upload to ${host}: the question in Chrome was closed or not answered. Do not try again unless the user asks you to.`,
-  );
+  if (answer === 'deny') throw new Error(`The user refused to upload that file to ${host}. Do not try again unless the user asks you to.`);
+  if (answer !== 'allow' && answer !== 'folder' && answer !== 'always') throw new Error(`The user did not allow the upload to ${host}: the question in Chrome was closed or not answered. Do not try again unless the user asks you to.`);
+  // The rules may have been lowered while the window was open.
+  await writable(urls);
+  // For a hidden file the answer covers that one file, whichever button it was.
+  if (!hidden && answer === 'folder') await chrome.storage.session.set({ uploadUntil: { ...(await until('uploadUntil')), [key]: Date.now() + WRITE_FOR_MS } });
+  if (!hidden && answer === 'always') {
+    const folders = await uploadFolders();
+    if (!folders.some((entry) => folderKey(entry) === key)) await chrome.storage.local.set({ uploadFolders: [...folders, from] });
+    await allowAgain(key);
+  }
+  return file;
 }
 
-/** For the activity page: the rules in force, the sites allowed for a while (with when that ends), and the state of rules.json. */
-export async function overview(): Promise<{ rules: Rules; rulesStatus: string; rulesFile: string; profile: string; writeUntil: Record<string, number> }> {
+export type Overview = {
+  rules: Rules;
+  rulesStatus: string;
+  rulesFile: string;
+  profile: string;
+  /** Sites allowed for 15 minutes, with when that ends. */
+  writeUntil: Record<string, number>;
+  /** Folders allowed for 15 minutes, with when that ends, and the ones allowed for good. */
+  uploadUntil: (UploadFolder & { until: number })[];
+  uploadFolders: UploadFolder[];
+  /** The user pressed stop: what was allowed for good asks again. */
+  stopped: boolean;
+};
+
+/** For the activity page: the rules in force, what is allowed without a question right now, and the state of rules.json. */
+export async function overview(): Promise<Overview> {
   const now = Date.now();
-  const current = Object.fromEntries(Object.entries(await writeUntil()).filter(([, until]) => until > now));
-  return { rules: await rulesInForce(), rulesStatus: rulesStatus(), rulesFile, profile: await profileName(), writeUntil: current };
+  const current = Object.fromEntries(Object.entries(await until('writeUntil')).filter(([, ends]) => ends > now));
+  const uploads = Object.entries(await until('uploadUntil'))
+    .filter(([, ends]) => ends > now)
+    .map(([key, ends]) => ({ site: key.split('\n')[1] ?? '', folder: key.split('\n')[2] ?? '', until: ends }));
+  const stopped = Array.isArray((await chrome.storage.session.get('stopped')).stopped);
+  return { rules: await rulesInForce(), rulesStatus: rulesStatus(), rulesFile, profile: await profileName(), writeUntil: current, uploadUntil: uploads, uploadFolders: await uploadFolders(), stopped };
 }
 
 // ---- Confirmation windows ------------------------------------------------------------------------
@@ -264,9 +353,9 @@ export type Prompt =
   | { kind: 'site'; host: string; url: string }
   | { kind: 'rules'; changes: Raise[] }
   | { kind: 'write'; host: string; action: string }
-  | { kind: 'upload'; host: string; action: string; path: string; size: number; hidden: boolean };
+  | { kind: 'upload'; host: string; action: string; path: string; size: number; hidden: boolean; folder: string };
 
-const ANSWERS: Record<Prompt['kind'], string[]> = { site: ['block', 'read', 'write'], rules: ['approve', 'reject'], write: ['deny', 'once', 'allow'], upload: ['deny', 'allow'] };
+const ANSWERS: Record<Prompt['kind'], string[]> = { site: ['block', 'read', 'write'], rules: ['approve', 'reject'], write: ['deny', 'once', 'allow', 'always'], upload: ['deny', 'allow', 'folder', 'always'] };
 const open = new Map<string, { prompt: Prompt; done(answer: string | undefined): void }>();
 
 /** Opens a window with the question and resolves with the button pressed, or undefined if the window was closed or time ran out. */
@@ -288,7 +377,7 @@ async function ask(prompt: Prompt): Promise<string | undefined> {
     open.set(id, { prompt, done });
   });
   try {
-    windowId = (await chrome.windows.create({ url: chrome.runtime.getURL(`confirm.html#${id}`), type: 'popup', width: 480, height: 420, focused: true }))?.id;
+    windowId = (await chrome.windows.create({ url: chrome.runtime.getURL(`confirm.html#${id}`), type: 'popup', width: 480, height: 460, focused: true }))?.id;
   } catch (error) {
     open.get(id)?.done(undefined); // no window could be shown: the same as no answer
     console.warn('web-hands: could not open a confirmation window', error);

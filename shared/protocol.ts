@@ -103,7 +103,11 @@ export type Acted = TabInfo & {
   wantsFile?: boolean;
   /** For a dropdown: the option that was chosen. */
   chosen?: string;
+  /** Answering the dialog let the tab close: it is gone. */
+  closed?: boolean;
 };
+/** What tab_close answers: the tab is gone, or its page asks first whether it may be left (a dialog is open on it). */
+export type Closing = { id: number } | (TabInfo & { asks: true });
 export type Status = { extension: string; browser: string; rules: string; profile?: string; rulesFile?: string };
 
 export function isRecord(x: unknown): x is Record<string, unknown> {

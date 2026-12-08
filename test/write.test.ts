@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
-import { loadExtension } from './fake-chrome.js';
+import { EXTENSION_ID, loadExtension } from './fake-chrome.js';
 import { built } from './helpers.js';
 
 const methods = (commands: { method: string; params: any }[]) => commands.map((c) => (c.method === 'Input.dispatchMouseEvent' || c.method === 'Input.dispatchKeyEvent' ? `${c.method}:${c.params.type}` : c.method));
@@ -288,6 +288,80 @@ test('"Cancel" on the debugging bar withdraws every allowance', async () => {
   assert.equal(events().at(-2)!.event, 'write-allowances-cleared');
 });
 
+test('"Always allow" opens one site to writing without questions, and stop makes it ask again', async () => {
+  const { local, windows, session, startTool, result, refusal, question, answer, pushRules, saved, cancelDebugging } = await open({ 'blog.example': 'write' });
+  const sites = () => (local.inForce as { sites: Record<string, string> }).sites;
+
+  let call = startTool('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  await answer('always');
+  assert.equal((await call).ok, true);
+  assert.equal(sites()['shop.example'], 'auto');
+  assert.deepEqual(saved(), [{ site: 'shop.example', level: 'auto' }], 'and the host is told to write it into the rules file');
+  assert.equal(session.writeUntil, undefined, 'nothing timed: it does not run out');
+  await result('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  assert.equal(windows.size, 0);
+
+  // For that site only.
+  await result('session-a', 'tab_open', { url: 'https://blog.example/' });
+  call = startTool('session-a', 'page_click', { tab: 101, ref: 'e1' });
+  assert.equal((await question()).prompt.host, 'blog.example');
+
+  // The rules are lowered while the window is open: "always" must not put the site back above them.
+  pushRules({ sites: { 'shop.example': 'auto', 'blog.example': 'read' } });
+  await sleep(20);
+  await answer('always');
+  assert.match((await call as { error: string }).error, /blog\.example is read-only/);
+  assert.equal(sites()['blog.example'], 'read');
+  assert.equal(saved().length, 1, 'nothing more was saved');
+
+  // The user presses Cancel on the debugging bar: the site asks again, until they allow it again.
+  cancelDebugging(100);
+  await sleep(20);
+  call = startTool('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  assert.deepEqual((await question()).prompt, { kind: 'write', host: 'shop.example', action: 'Click: button "in https://shop.example/"' });
+  await answer('once');
+  await call;
+  call = startTool('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  await answer('always');
+  await call;
+  await result('session-a', 'page_click', { tab: 100, ref: 'e1' });
+  assert.equal(windows.size, 0);
+  assert.equal(saved().length, 1, 'it was at that level already: nothing to save');
+  await refusal('session-a', 'page_click', { tab: 101, ref: 'e1' });
+});
+
+test('several lines go in with one call, as Enter between them, and never into a one-line field', async () => {
+  const { page, commands, result, refusal } = await open({ 'shop.example': 'auto' });
+  const typed = () => inputs(commands).filter((c) => c.method === 'Input.insertText' || c.params.type === 'keyDown').map((c) => (c.method === 'Input.insertText' ? c.params.text : c.params.key));
+  page.focused = true;
+
+  await result('session-a', 'page_type', { tab: 100, ref: 'e1', text: '첫 줄\n\n둘째 줄\r\n셋째 줄' });
+  assert.deepEqual(typed(), ['첫 줄', 'Enter', 'Enter', '둘째 줄', 'Enter', '셋째 줄'], 'an empty line is one more Enter');
+
+  // Enter in a one-line field would send the form: refused before a single letter.
+  commands.length = 0;
+  page.oneLine = true;
+  assert.match(await refusal('session-a', 'page_type', { tab: 100, ref: 'e1', text: 'search words\nmore' }), /holds one line.*Nothing was typed/);
+  assert.deepEqual(typed(), []);
+  await result('session-a', 'page_type', { tab: 100, ref: 'e1', text: 'search words', key: 'Enter' });
+  assert.deepEqual(typed(), ['search words', 'Enter'], 'one line and the key, asked for by name, still work there');
+
+  // The first Enter moves the cursor elsewhere: the rest is not typed into whatever has it now.
+  commands.length = 0;
+  page.oneLine = false;
+  page.enterBlurs = true;
+  assert.match(await refusal('session-a', 'page_type', { tab: 100, ref: 'e1', text: 'one\ntwo\nthree' }), /cursor left that element after 2 of 3 lines/);
+  assert.deepEqual(typed(), ['one', 'Enter', 'two']);
+
+  // The user presses Cancel on the debugging bar while the lines are going in: the rest stays out.
+  commands.length = 0;
+  page.enterBlurs = false;
+  page.focused = true;
+  page.enterCancels = true;
+  assert.match(await refusal('session-a', 'page_type', { tab: 100, ref: 'e1', text: 'one\ntwo\nthree' }), /The user stopped this after 1 of 3 lines/);
+  assert.deepEqual(typed(), ['one', 'Enter']);
+});
+
 test('a screenshot is refused when it would show a frame that may not be read', async () => {
   const { frames, tabs, commands, result, refusal } = await open({ 'shop.example': 'read', 'ok.example': 'read', 'bank.example': 'block' });
   frames.set(100, [{ frameId: 1, parentFrameId: 0, url: 'https://ok.example/widget' }]);
@@ -338,7 +412,7 @@ test('the debugger is only ever sent the commands on the list', async () => {
 
 // ---- Uploads, dialogs, tabs the page opens ---------------------------------------------------------
 
-test('an upload is asked about every time, with the file\'s real path, whatever was allowed before', async () => {
+test('an upload is asked about with the file\'s real path, whatever writing was allowed before', async () => {
   const { page, disk, commands, sent, session, startTool, result, refusal, question, answer, closeWindow, events } = await open({ 'bot.example': 'auto' });
   page.clickAsksForFile = 'top';
   page.kind = 'file input';
@@ -347,7 +421,7 @@ test('an upload is asked about every time, with the file\'s real path, whatever 
   const sets = () => commands.filter((c) => c.method === 'DOM.setFileInputFiles');
 
   let call = startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/photo.jpg' });
-  assert.deepEqual((await question()).prompt, { kind: 'upload', host: 'shop.example', action: 'Upload a file with: file input "in https://shop.example/"', path: '/Users/me/photo.jpg', size: 204800, hidden: false });
+  assert.deepEqual((await question()).prompt, { kind: 'upload', host: 'shop.example', action: 'Upload a file with: file input "in https://shop.example/"', path: '/Users/me/photo.jpg', size: 204800, hidden: false, folder: '/Users/me' });
   assert.deepEqual(inputs(commands), [], 'nothing is clicked while the question is open');
   await answer('allow');
   assert.equal((await call as { result: { uploaded: string } }).result.uploaded, '/Users/me/photo.jpg');
@@ -437,6 +511,132 @@ test('uploading through a button is a click on that button first, and needs the 
   assert.equal((await question()).prompt.kind, 'upload');
   await answer('allow');
   assert.equal((await call).ok, true);
+});
+
+test('a folder can be allowed for one site: other folders, other sites and hidden files still ask', async () => {
+  const local: Record<string, unknown> = {};
+  const extension = loadExtension(local);
+  extension.withRules({ 'shop.example': 'auto', 'blog.example': 'auto' });
+  await extension.result('session-a', 'tab_open', { url: 'https://shop.example/' });
+  await extension.result('session-a', 'tab_open', { url: 'https://blog.example/' });
+  const { page, disk, commands, session, startTool, result, question, answer, events, cancelDebugging, onMessage } = extension;
+  page.clickAsksForFile = 'top';
+  page.kind = 'file input';
+  for (const path of ['/Users/me/cards/1.png', '/Users/me/cards/2.png', '/Users/me/cards/.env', '/Users/me/cards/old/3.png', '/Users/me/taxes.pdf']) disk.set(path, { path, size: 1000 });
+  disk.set('/Users/me/cards/link.png', { path: '/Users/me/.ssh/id_ed25519', size: 411 });
+  const upload = (tab: number, path: string) => startTool('session-a', 'page_upload', { tab, ref: 'e1', path });
+  const sets = () => commands.filter((c) => c.method === 'DOM.setFileInputFiles').map((c) => c.params.files[0]);
+  /** Uploads and says whether the user was asked; if so, answers. */
+  const asked = async (tab: number, path: string, choice = 'allow') => {
+    const call = upload(tab, path);
+    const windowOpened = await Promise.race([question().then(() => true), call.then(() => false)]);
+    if (windowOpened) await answer(choice);
+    assert.equal((await call).ok, true);
+    return windowOpened;
+  };
+
+  // For 15 minutes.
+  let call = upload(100, '/Users/me/cards/1.png');
+  assert.deepEqual((await question()).prompt, { kind: 'upload', host: 'shop.example', action: 'Upload a file with: file input "in https://shop.example/"', path: '/Users/me/cards/1.png', size: 1000, hidden: false, folder: '/Users/me/cards' });
+  await answer('folder');
+  await call;
+  assert.equal(await asked(100, '/Users/me/cards/2.png'), false, 'the next file from that folder goes without a question');
+  assert.deepEqual(events().at(-1), { event: 'upload-allowed', site: 'shop.example', path: '/Users/me/cards/2.png', by: '15 minutes' });
+  assert.equal(await asked(100, '/Users/me/taxes.pdf'), true, 'a file from another folder asks');
+  assert.equal(await asked(100, '/Users/me/cards/old/3.png'), true, 'so does a folder inside the allowed one');
+  assert.equal(await asked(101, '/Users/me/cards/2.png'), true, 'and the same folder for another site');
+  assert.equal(await asked(100, '/Users/me/cards/.env', 'always'), true, 'a hidden file asks');
+  assert.equal(await asked(100, '/Users/me/cards/.env'), true, 'every time, whichever button was pressed');
+  assert.equal(await asked(100, '/Users/me/cards/link.png'), true, 'a name in the folder that leads to a file elsewhere is judged by where the file really is');
+  assert.equal(local.uploadFolders, undefined, 'nothing was allowed for good');
+  session.uploadUntil = Object.fromEntries(Object.keys(session.uploadUntil as object).map((key) => [key, Date.now() - 1]));
+  assert.equal(await asked(100, '/Users/me/cards/2.png', 'always'), true, 'the 15 minutes run out');
+
+  // For good: kept in the extension's own storage, across a restart of the worker.
+  assert.deepEqual(local.uploadFolders, [{ site: 'shop.example', folder: '/Users/me/cards' }]);
+  assert.equal(await asked(100, '/Users/me/cards/1.png'), false);
+  assert.deepEqual(events().at(-1), { event: 'upload-allowed', site: 'shop.example', path: '/Users/me/cards/1.png', by: 'always' });
+  assert.equal(await asked(101, '/Users/me/cards/1.png'), true, 'still for that one site');
+  assert.equal(await asked(100, '/Users/me/taxes.pdf'), true, 'and that one folder');
+  assert.equal(await asked(100, '/Users/me/cards/.env'), true);
+
+  // Stop: it asks again until the user allows it again.
+  cancelDebugging(100);
+  await sleep(20);
+  assert.equal(await asked(100, '/Users/me/cards/1.png', 'allow'), true);
+  assert.equal(await asked(100, '/Users/me/cards/1.png', 'always'), true, '"this file only" did not bring the folder back');
+  assert.equal(await asked(100, '/Users/me/cards/2.png'), false);
+  assert.equal((local.uploadFolders as unknown[]).length, 1, 'listed once');
+
+  // The activity page takes the folder off the list, and nothing else can.
+  const panel = { id: EXTENSION_ID, url: `chrome-extension://${EXTENSION_ID}/panel.html` };
+  onMessage.fire({ panel: 'forget-folder', site: 'shop.example', folder: '/Users/me/cards' }, { id: EXTENSION_ID, url: 'https://shop.example/' }, () => {});
+  await sleep(20);
+  assert.equal((local.uploadFolders as unknown[]).length, 1);
+  onMessage.fire({ panel: 'forget-folder', site: 'shop.example', folder: '/Users/me/cards' }, panel, () => {});
+  await sleep(20);
+  assert.deepEqual(local.uploadFolders, []);
+  assert.equal(await asked(100, '/Users/me/cards/2.png'), true);
+  assert.equal(sets().length, 17, 'every upload that was allowed set exactly one file');
+
+  // Another Chrome profile has its own storage: nothing carries over.
+  local.uploadFolders = [{ site: 'shop.example', folder: '/Users/me/cards' }];
+  const other = loadExtension();
+  other.withRules({ 'shop.example': 'auto' });
+  await other.result('session-a', 'tab_open', { url: 'https://shop.example/' });
+  other.page.clickAsksForFile = 'top';
+  other.page.kind = 'file input';
+  other.disk.set('/Users/me/cards/1.png', { path: '/Users/me/cards/1.png', size: 1000 });
+  call = other.startTool('session-a', 'page_upload', { tab: 100, ref: 'e1', path: '/Users/me/cards/1.png' });
+  assert.equal((await other.question()).prompt.kind, 'upload');
+
+  // The rules are lowered while the window is open: the answer no longer counts.
+  other.pushRules({ sites: { 'shop.example': 'read' } });
+  await sleep(20);
+  await other.answer('always');
+  assert.match((await call as { error: string }).error, /shop\.example is read-only/);
+  assert.equal(other.local.uploadFolders, undefined);
+  assert.equal(other.commands.filter((c) => c.method === 'DOM.setFileInputFiles').length, 0);
+  void result;
+});
+
+test('a tab whose page asks before it is left stays open, and says so at once', async () => {
+  const { page, tabs, commands, startTool, result, refusal, question, answer } = await open({});
+  let call = startTool('session-a', 'page_type', { tab: 100, ref: 'e1', text: 'a draft' });
+  await answer('once');
+  await call;
+
+  // The page asks "Leave site?". The call comes back with the question instead of waiting for it.
+  page.closeAsks = true;
+  const asks = await result('session-a', 'tab_close', { tab: 100 });
+  assert.deepEqual(asks, { id: 100, title: 'Title of https://shop.example/', url: 'https://shop.example/', dialog: { type: 'beforeunload', message: '' }, asks: true });
+  assert.ok(tabs.has(100));
+  assert.equal((await result('session-a', 'tab_close', { tab: 100 })).asks, true, 'asking again changes nothing');
+
+  // Staying is free. Leaving throws the draft away, so it is a write.
+  assert.equal((await result('session-a', 'page_click', { tab: 100, dialog: 'dismiss' })).dialog, undefined);
+  assert.ok(tabs.has(100));
+  assert.equal((await result('session-a', 'tabs_list')).length, 1, 'the tab is still the session\'s');
+  await result('session-a', 'tab_close', { tab: 100 });
+  call = startTool('session-a', 'page_click', { tab: 100, dialog: 'accept' });
+  assert.equal((await question()).prompt.action, 'Accept the dialog: ""');
+  await answer('deny');
+  await call;
+  assert.ok(tabs.has(100));
+  call = startTool('session-a', 'page_click', { tab: 100, dialog: 'accept' });
+  await answer('once');
+  assert.deepEqual((await call as { result: unknown }).result, { id: 100, title: '', url: '', closed: true });
+  assert.equal(tabs.has(100), false);
+  assert.deepEqual(commands.filter((c) => c.method === 'Page.handleJavaScriptDialog').map((c) => c.params), [{ accept: false }, { accept: true }]);
+
+  // A tab the agent never typed into or clicked in: the debugger is not attached just to close it.
+  // If Chrome asks the user there all the same, the call says so instead of waiting for minutes.
+  await result('session-a', 'tab_open', { url: 'https://shop.example/other' });
+  const attachedBefore = commands.length;
+  assert.match(await refusal('session-a', 'tab_close', { tab: 101 }), /did not close. Chrome may be asking the user/);
+  assert.equal(commands.length, attachedBefore);
+  page.closeAsks = false;
+  assert.deepEqual(await result('session-a', 'tab_close', { tab: 101 }), { id: 101 });
 });
 
 test('the debugger lets go when idle and takes hold again when needed', async () => {

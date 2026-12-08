@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <title>web-hands 초안 연습</title>
+</head>
+<body>
+  <h1>초안 연습</h1>
+  <!-- A page that asks before it is left, once something has been typed: closing its tab opens "Leave site?". -->
+  <label>초안 <textarea id="draft" rows="3"></textarea></label>
+  <p id="draft-echo">저장 안 된 글 없음</p>
+  <script>
+    document.getElementById('draft').addEventListener('input', (e) => {
+      document.getElementById('draft-echo').textContent = `저장 안 된 글: ${e.target.value}`;
+      window.onbeforeunload = (event) => { event.preventDefault(); return ''; };
+    });
+  </script>
+</body>
+</html>

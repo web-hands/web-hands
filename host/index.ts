@@ -162,7 +162,7 @@ function pushRules(): void {
 function saveRule(site: unknown, level: unknown): void {
   const file = rulesFile();
   if (typeof site !== 'string' || !/^(\*\.)?[a-z0-9.\-\[\]:]{1,253}$/.test(site)) return;
-  if (level !== 'block' && level !== 'read' && level !== 'write') return;
+  if (level !== 'block' && level !== 'read' && level !== 'write' && level !== 'auto') return;
   let data: Record<string, unknown> = { default: 'ask', sites: {} };
   try {
     data = JSON.parse(readFileSync(file, 'utf8'));

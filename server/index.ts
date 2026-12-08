@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
-import type { Acted, PageSnapshot, PageText, Scroll, TabInfo } from '../shared/protocol.js';
+import type { Acted, Closing, PageSnapshot, PageText, Scroll, TabInfo } from '../shared/protocol.js';
 import { call, profiles } from './bridge.js';
 import { renderFind, renderSnapshot, renderText, untrusted } from './render.js';
 
@@ -81,11 +81,20 @@ function createServer(): McpServer {
   server.registerTool(
     'tab_close',
     {
-      description: 'Close one of this session\'s tabs.',
+      description: 'Close one of this session\'s tabs. A page holding unsaved work may ask first whether it may be left: the tab then stays open with that dialog, to be answered with page_click.',
       inputSchema: z.object({ tab }),
       annotations: { readOnlyHint: false },
     },
-    (args) => answer(async () => `Closed tab ${((await call('tab_close', args)) as TabInfo).id}.`),
+    (args) =>
+      answer(async () => {
+        const closing = (await call('tab_close', args)) as Closing;
+        if (!('asks' in closing)) return `Closed tab ${closing.id}.`;
+        return [
+          `Tab ${closing.id} is still open: the page asks whether it may be left, usually because something typed there is not saved.`,
+          untrusted(tabLine(closing), marker()),
+          'To close it and lose what is not saved: page_click with dialog set to accept, and no ref. To keep the tab: dialog set to dismiss.',
+        ].join('\n');
+      }),
   );
 
   server.registerTool(
@@ -149,7 +158,7 @@ function createServer(): McpServer {
   const changes = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
   const ref = z.string().describe('Ref of the element from a snapshot, e.g. e12');
   const after = (done: string, now: Acted) =>
-    [
+    now.closed ? `${done}\nTab ${now.id} has closed.` : [
       done,
       untrusted(tabLine(now), marker()),
       ...(now.opened?.length ? [`The page opened ${now.opened.length === 1 ? 'a new tab' : 'new tabs'}: ${now.opened.join(', ')}. tabs_list shows them.`] : []),
@@ -179,6 +188,7 @@ function createServer(): McpServer {
     {
       description:
         'Type into a text field (text), replace what is there (clear), press a key such as Enter or Tab (key), or choose an option of a dropdown by its text (select). ' +
+        'Line breaks in text are typed as Enter, so several lines or paragraphs go in with one call (not into a one-line field, where Enter sends the form). ' +
         'The element is clicked first to put the cursor in it, unless the cursor is already there (a snapshot marks that element "focused"). Only on sites the user has opened to writing; the user may be asked to confirm in Chrome.',
       inputSchema: z.object({
         tab,
@@ -202,7 +212,7 @@ function createServer(): McpServer {
     {
       description:
         'Put a file from this computer into a file field of a page: give the ref of the file field, or of the button that opens the file chooser. ' +
-        'The user is asked in Chrome every time, with the file\'s real path shown, and this call waits for the answer. Only upload a file the user asked you to upload.',
+        'The user is asked in Chrome, with the file\'s real path shown, and this call waits for the answer; they can allow a folder for a site, and then files in it go without a question. Only upload a file the user asked you to upload.',
       inputSchema: z.object({ tab, ref, path: z.string().describe('Absolute path of the file') }),
       annotations: changes,
     },

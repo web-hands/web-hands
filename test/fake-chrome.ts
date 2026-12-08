@@ -69,6 +69,14 @@ export function loadExtension(local: Record<string, unknown> = {}) {
     /** Whether the element has the focus now, and whether a click gives it the focus. */
     /** What kind of element the refs are. */
     kind: 'button',
+    /** Whether the element is a one-line field, where Enter sends the form. */
+    oneLine: false,
+    /** Whether pressing Enter takes the cursor out of the element (the form was sent). */
+    enterBlurs: false,
+    /** Whether the user presses "Cancel" on the debugging bar the moment Enter is pressed. */
+    enterCancels: false,
+    /** Whether the page asks "Leave site?" when its tab is closed. */
+    closeAsks: false,
     focused: false,
     clickFocuses: true,
     /** How long after a click the focus arrives. In a frame from another site it is not at once. */
@@ -88,6 +96,8 @@ export function loadExtension(local: Record<string, unknown> = {}) {
   const onTabCreated = event();
   /** A command that never answers because a dialog froze the page; answering the dialog releases it. */
   let frozen: (() => void) | undefined;
+  /** A tab whose closing waits for the answer to "Leave site?". */
+  let leaving: { id: number; done(): void } | undefined;
   let nextTabId = 100;
   let nextWindowId = 1;
 
@@ -149,7 +159,12 @@ export function loadExtension(local: Record<string, unknown> = {}) {
         load(id, change.url);
       },
       onUpdated,
-      remove: async (id: number) => void tabs.delete(id),
+      remove: async (id: number) => {
+        if (!page.closeAsks) return void tabs.delete(id);
+        // Chrome asks the user, and waits. The debugger hears of the question only if it is attached.
+        if (debugging.has(id)) onDebugEvent.fire({ tabId: id }, 'Page.javascriptDialogOpening', { type: 'beforeunload', message: '' });
+        await new Promise<void>((done) => (leaving = { id, done }));
+      },
       group: async ({ tabIds, groupId = 500 + tabs.size }: { tabIds: number; groupId?: number }) => {
         tabs.get(tabIds)!.groupId = groupId;
         return groupId;
@@ -180,9 +195,20 @@ export function loadExtension(local: Record<string, unknown> = {}) {
             await new Promise<void>((resolve) => (frozen = resolve)); // the click does not come back while the dialog is open
           }
         }
+        if (method === 'Input.dispatchKeyEvent' && params.type === 'keyDown' && params.key === 'Enter' && page.enterBlurs) page.focused = false;
+        if (method === 'Input.dispatchKeyEvent' && params.type === 'keyUp' && params.key === 'Enter' && page.enterCancels) {
+          debugging.delete(tabId);
+          onDetach.fire({ tabId }, 'canceled_by_user');
+        }
         if (method === 'Page.handleJavaScriptDialog') {
           onDebugEvent.fire({ tabId }, 'Page.javascriptDialogClosed', {});
           frozen?.();
+          if (leaving?.id === tabId && params.accept) {
+            tabs.delete(tabId);
+            debugging.delete(tabId);
+            leaving.done();
+          }
+          if (leaving?.id === tabId) leaving = undefined;
         }
         if (method === 'Page.getFrameTree') {
           return { frameTree: { frame: { id: 'top', url: tabs.get(tabId)!.url }, childFrames: (frames.get(tabId) ?? []).map((frame) => ({ frame: { id: `cdp-${frame.frameId}`, url: frame.url } })) } };
@@ -228,6 +254,7 @@ export function loadExtension(local: Record<string, unknown> = {}) {
         if (source.includes('.framePoint(')) return each(() => (page.frameCovered ? { error: 'The frame holding that element is covered or scrolled out of view.' } : { x: injection.args[1].x + 100, y: injection.args[1].y + 200 }));
         // The pointer is over the element only if it was sent to where the element really ended up.
         if (source.includes('.hovered(')) return each(() => !measuredWhileMoving);
+        if (source.includes('.oneLine(')) return each(() => page.oneLine);
         if (source.includes('.focused(') || source.includes('.frameFocused(')) return each(() => page.focused);
         if (source.includes('.select(')) return each(() => (injection.args[1] === 'no such option' ? { error: 'No such option.' } : { text: injection.args[1] }));
         if (source.includes('__webHandsText')) return each((frame) => ({ title: 'Fake page', url: frame.reports ?? frame.url, text: `text of ${frame.url}`, total: 9 }));
@@ -251,6 +278,7 @@ export function loadExtension(local: Record<string, unknown> = {}) {
     crypto,
     // The worker detaches the debugger after 20 idle seconds. Tests do not wait that long: that one delay is 1.5 seconds here.
     setTimeout: (run: () => void, ms?: number) => {
+      if (ms === 4_000) return setTimeout(run, 150); // how long tab_close waits for a tab that does not close
       if (ms !== 20_000) return setTimeout(run, ms);
       // Not allowed to keep the test process alive: while a dialog stays open this timer renews itself for ever.
       return setTimeout(run, 1500).unref();

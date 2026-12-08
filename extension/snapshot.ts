@@ -25,6 +25,7 @@ type Api = {
   framePoint(child: string, at: Point): Point | Failed;
   hovered(ref: number): boolean;
   focused(ref: number): boolean;
+  oneLine(ref: number): boolean;
   frameFocused(child: string): boolean;
   select(ref: number, option: string): { text: string } | Failed;
 };
@@ -404,6 +405,12 @@ function install(): Api {
       return el !== undefined && active !== null && (active === el || el.contains(active));
     },
     frameFocused: (child) => document.activeElement === frameWith(child),
+    // Whether the cursor is in a one-line field, where Enter sends the form instead of starting a line.
+    oneLine(ref) {
+      const el = find(ref);
+      const active = document.activeElement;
+      return (active !== null && el?.contains(active) ? active : el) instanceof HTMLInputElement;
+    },
 
     // A <select> opens a menu drawn by the system, which input events cannot reach. Its value is
     // set directly and the page is told with the same events a user's choice would fire.

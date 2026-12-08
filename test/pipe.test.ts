@@ -233,13 +233,19 @@ test('the host carries rules.json to the extension, and only the extension can h
   assert.equal(statSync(rulesPath).mode & 0o777, 0o600);
   assert.equal(host.rules[2]!.text, readFileSync(rulesPath, 'utf8'));
 
-  // Only the three levels a window offers can be saved this way, and only for something shaped like a site.
+  // "Always allow" in the window that asks before a write saves the level that asks no more.
   host.notify({ save: { site: 'new.example', level: 'auto' } });
+  await until(() => host.rules.length === 4, 'the saved rules to come back');
+  assert.equal(JSON.parse(readFileSync(rulesPath, 'utf8')).sites['new.example'], 'auto');
+
+  // Only the levels a window offers can be saved this way, and only for something shaped like a site.
+  host.notify({ save: { site: 'new.example', level: 'ask' } });
+  host.notify({ save: { site: 'other.example', level: 'admin' } });
   host.notify({ save: { site: '../../etc/passwd', level: 'read' } });
   host.notify({ save: { site: 'x.example"; rm -rf', level: 'read' } });
   host.notify({ event: { event: 'site-question', site: 'new.example', answer: 'read' } });
   await until(() => logged().some((line) => line.event === 'site-question'), 'the event to be logged');
-  assert.deepEqual(Object.keys(JSON.parse(readFileSync(rulesPath, 'utf8')).sites), ['a.example', 'new.example']);
+  assert.deepEqual(JSON.parse(readFileSync(rulesPath, 'utf8')).sites, { 'a.example': 'read', 'new.example': 'auto' });
   assert.deepEqual(logged().at(-1), { ts: logged().at(-1).ts, profile: 'main', event: 'site-question', site: 'new.example', answer: 'read' });
 
   // A program that connects to the socket, as an MCP server does, cannot do any of that.
@@ -257,7 +263,7 @@ test('the host carries rules.json to the extension, and only the extension can h
     socket.destroy();
   }
   assert.equal(readFileSync(rulesPath, 'utf8'), before);
-  assert.equal(host.rules.length, 3, 'and nothing made the host send different rules to the extension');
+  assert.equal(host.rules.length, 4, 'and nothing made the host send different rules to the extension');
   assert.deepEqual(host.received.filter((tool) => tool !== 'rules' && tool !== 'tabs_list'), ['save'], 'a call named "save" is just a tool name the extension refuses');
 
   // A broken file is the user's to fix: an answer is not allowed to overwrite it.

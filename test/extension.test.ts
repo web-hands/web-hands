@@ -460,9 +460,36 @@ test('the activity page is told what is going on, and only the activity page', a
   }
   assert.deepEqual(Object.keys(session.writeUntil as object), ['shop.example', 'old.example'], 'and could not withdraw anything either');
 
-  // The page's one button: everything allowed "for 15 minutes" is withdrawn.
+  // "Withdraw all": everything allowed "for 15 minutes" is withdrawn.
   assert.equal(await ask({ panel: 'stop' }, page), true);
   assert.deepEqual(session.writeUntil, {});
+  assert.equal((structuredClone(await ask({ panel: 'load' }, page)) as any).stopped, true);
+});
+
+test('the activity page lists what goes without a question, and can only take it away', async () => {
+  const local: Record<string, unknown> = { uploadFolders: [{ site: 'shop.example', folder: '/Users/me/cards' }] };
+  const { onMessage, session, withRules, saved } = loadExtension(local);
+  withRules({ 'shop.example': 'auto', 'blog.example': 'write' });
+  session.uploadUntil = { 'upload\nblog.example\n/Users/me/out': Date.now() + 300_000, 'upload\nold.example\n/tmp': Date.now() - 1 };
+  const page = { id: EXTENSION_ID, url: `chrome-extension://${EXTENSION_ID}/panel.html` };
+  const ask = (message: unknown, sender: object) => new Promise<unknown>((resolve) => {
+    onMessage.fire(message, sender, resolve);
+    setTimeout(() => resolve('no answer'), 100);
+  });
+  const state = structuredClone(await ask({ panel: 'load' }, page)) as any;
+  assert.deepEqual(state.uploadFolders, [{ site: 'shop.example', folder: '/Users/me/cards' }]);
+  assert.deepEqual(state.uploadUntil.map((entry: any) => [entry.site, entry.folder]), [['blog.example', '/Users/me/out']]);
+  assert.equal(state.stopped, false);
+
+  // A page cannot change a site's level; the activity page can only lower "without asking" to "ask first".
+  assert.equal(await ask({ panel: 'ask-first', site: 'shop.example' }, { id: EXTENSION_ID, url: 'https://shop.example/' }), 'no answer');
+  assert.equal((local.inForce as any).sites['shop.example'], 'auto');
+  assert.equal(await ask({ panel: 'ask-first', site: 'blog.example' }, page), true);
+  assert.equal(await ask({ panel: 'ask-first', site: 'new.example' }, page), true);
+  assert.deepEqual((local.inForce as any).sites, { 'shop.example': 'auto', 'blog.example': 'write' }, 'a site that is not at that level is left alone: nothing is raised or added');
+  assert.equal(await ask({ panel: 'ask-first', site: 'shop.example' }, page), true);
+  assert.equal((local.inForce as any).sites['shop.example'], 'write');
+  assert.deepEqual(saved(), [{ site: 'shop.example', level: 'write' }]);
 });
 
 test('the profile has a name, which only the activity page can change, and the host hears it first', async () => {

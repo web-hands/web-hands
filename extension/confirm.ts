@@ -50,21 +50,29 @@ if (!prompt) {
     button(t('거부', 'Refuse'), 'deny'),
     button(t('이번만 허용', 'Allow this once'), 'once'),
     button(t('15분간 허용', 'Allow for 15 minutes'), 'allow'),
+    button(t('항상 허용', 'Always allow'), 'always'),
   );
   byId('note').textContent = t(
-    '시킨 일이 아니라면 거부하세요. 15분간 허용을 누르면 이 사이트에서는 그동안 다시 묻지 않습니다.',
-    'Refuse this unless it is what you asked for. "Allow for 15 minutes" stops the questions for this site for that long.',
+    '시킨 일이 아니라면 거부하세요. 15분간 허용을 누르면 이 사이트에서는 그동안 다시 묻지 않습니다. 항상 허용을 누르면 이 사이트에서는 클릭과 입력을 다시 묻지 않고, 그 설정이 규칙 파일에 저장됩니다(확장 아이콘을 눌러 되돌릴 수 있습니다). 파일 업로드는 따로 묻습니다.',
+    'Refuse this unless it is what you asked for. "Allow for 15 minutes" stops the questions for this site for that long. "Always allow" stops the questions about clicking and typing on this site for good and saves that in the rules file (click the extension\'s icon to undo it). Uploading a file is asked about separately.',
   );
 } else if (prompt.kind === 'upload') {
   byId('title').textContent = t('AI 에이전트가 이 컴퓨터의 파일을 올리려고 합니다', 'The AI agent wants to upload a file from this computer');
   const size = prompt.size < 1024 * 1024 ? `${Math.max(1, Math.round(prompt.size / 1024))} KB` : `${(prompt.size / 1024 / 1024).toFixed(1)} MB`;
   byId('body').append(element('div', `${prompt.path}  (${size})`, 'box big'), element('div', `→ ${prompt.host}   ${prompt.action}`, 'box'));
   if (prompt.hidden) byId('body').append(element('p', t('⚠ 숨김 폴더나 숨김 파일입니다. 키나 설정 파일일 수 있습니다.', '⚠ This is a hidden file or inside a hidden folder. It may hold keys or settings.'), 'warn'));
-  byId('buttons').append(button(t('거부', 'Refuse'), 'deny'), button(t('이 파일 올리기 허용', 'Allow uploading this file'), 'allow'));
-  byId('note').textContent = t(
-    '올리라고 시킨 파일이 맞는지 경로를 확인하세요. 업로드는 매번 묻습니다.',
-    'Check that this is the file you asked to upload. Uploads are asked about every time.',
-  );
+  byId('buttons').append(button(t('거부', 'Refuse'), 'deny'), button(t('이 파일만 허용', 'Allow this file only'), 'allow'));
+  // A hidden file is asked about every time: its folder cannot be allowed.
+  if (!prompt.hidden) {
+    byId('body').append(element('div', t(`폴더: ${prompt.folder}`, `Folder: ${prompt.folder}`), 'box'));
+    byId('buttons').append(button(t('이 폴더 15분간 허용', 'Allow this folder for 15 minutes'), 'folder'), button(t('이 폴더 항상 허용', 'Always allow this folder'), 'always'));
+  }
+  byId('note').textContent = prompt.hidden
+    ? t('올리라고 시킨 파일이 맞는지 경로를 확인하세요. 숨김 파일은 매번 묻습니다.', 'Check that this is the file you asked to upload. Hidden files are asked about every time.')
+    : t(
+        '올리라고 시킨 파일이 맞는지 경로를 확인하세요. 폴더를 허용하면 그 폴더에 바로 들어 있는 파일은 이 사이트로 올릴 때 다시 묻지 않습니다(하위 폴더와 숨김 파일은 계속 묻습니다). 확장 아이콘을 눌러 되돌릴 수 있습니다.',
+        'Check that this is the file you asked to upload. Allowing the folder stops the questions for files directly inside it when they go to this site (folders inside it and hidden files are still asked about). Click the extension\'s icon to undo it.',
+      );
 } else {
   byId('title').textContent = t('rules.json이 바뀌어 권한이 늘어납니다', 'rules.json changed and would give more permission');
   const list = element('div', '', 'box');

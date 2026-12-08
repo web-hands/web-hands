@@ -2,9 +2,9 @@
 // native host report and has one button, which withdraws permission. Everything from outside
 // (site names, URLs, error text) is only ever set as text, never as HTML.
 import type { LogEntry, LogReply } from '../shared/protocol.js';
-import type { Rules } from '../shared/rules.js';
+import type { Overview } from './permits.js';
 
-type State = { connected: boolean; rules: Rules; rulesStatus: string; rulesFile: string; profile: string; writeUntil: Record<string, number>; log?: LogReply['log'] };
+type State = Overview & { connected: boolean; log?: LogReply['log'] };
 
 const korean = navigator.language.startsWith('ko');
 const t = (ko: string, en: string) => (korean ? ko : en);
@@ -46,6 +46,8 @@ function describe(entry: LogEntry): { what: string; detail: string; refused: boo
       return { what: t('쓰기 질문', 'write question'), detail: `${text('site')} → ${answer}`, refused };
     case 'upload-question':
       return { what: t('업로드 질문', 'upload question'), detail: `${text('path')} → ${text('site')} → ${answer}`, refused };
+    case 'upload-allowed':
+      return { what: t('업로드(안 물음)', 'upload, not asked'), detail: `${text('path')} → ${text('site')}  ·  ${text('by')}`, refused: false };
     case 'rules-raise':
     case 'rules-lowered': {
       const changes = Array.isArray(entry.changes) ? (entry.changes as { site: string; from: string; to: string }[]).map((c) => `${c.site}: ${c.from} → ${c.to}`).join(', ') : '';
@@ -80,21 +82,30 @@ function show(state: State): void {
     );
   }
 
-  // Sites the agent may write to without asking, for now.
-  byId('allowed-title').textContent = t('지금 쓰기가 허용된 사이트', 'Sites the agent may write to right now');
+  // What the agent may do without asking: for 15 minutes, or for good.
+  byId('allowed-title').textContent = t('묻지 않고 하는 것', 'What the agent does without asking');
   const allowed = byId('allowed');
   allowed.replaceChildren();
-  const sites = Object.entries(state.writeUntil);
-  if (sites.length === 0) {
-    allowed.append(element('div', t('없음. 쓰려고 하면 물어봅니다.', 'None. It will ask before writing.'), 'note'));
+  const left = (until: number) => t(`${Math.max(1, Math.ceil((until - Date.now()) / 60_000))}분 남음`, `${Math.max(1, Math.ceil((until - Date.now()) / 60_000))} min left`);
+  const undo = (label: string, message: object) => {
+    const el = element('button', label);
+    el.addEventListener('click', () => void chrome.runtime.sendMessage(message).then(load));
+    return el;
+  };
+  const always = state.stopped ? t('항상(지금은 물음)', 'always (asking for now)') : t('항상', 'always');
+  for (const [site, until] of Object.entries(state.writeUntil)) allowed.append(row(element('span', t(`쓰기  ${site}`, `write  ${site}`), 'mono grow'), element('span', left(until), 'note')));
+  for (const [site, level] of Object.entries(state.rules.sites)) {
+    if (level === 'auto') allowed.append(row(element('span', t(`쓰기  ${site}`, `write  ${site}`), 'mono grow'), element('span', always, 'note'), undo(t('묻기로', 'Ask first'), { panel: 'ask-first', site })));
+  }
+  for (const { site, folder, until } of state.uploadUntil) allowed.append(row(element('span', t(`업로드  ${folder} → ${site}`, `upload  ${folder} → ${site}`), 'mono grow'), element('span', left(until), 'note')));
+  for (const { site, folder } of state.uploadFolders) {
+    allowed.append(row(element('span', t(`업로드  ${folder} → ${site}`, `upload  ${folder} → ${site}`), 'mono grow'), element('span', always, 'note'), undo(t('지우기', 'Remove'), { panel: 'forget-folder', site, folder })));
+  }
+  if (allowed.children.length === 0) {
+    allowed.append(element('div', t('없음. 쓰거나 올리려고 하면 물어봅니다.', 'Nothing. It will ask before writing or uploading.'), 'note'));
   } else {
-    for (const [site, until] of sites) {
-      const minutes = Math.max(1, Math.ceil((until - Date.now()) / 60_000));
-      allowed.append(row(element('span', site, 'mono grow'), element('span', t(`${minutes}분 남음`, `${minutes} min left`), 'note')));
-    }
-    const stop = element('button', t('전부 취소', 'Withdraw all'));
-    stop.addEventListener('click', () => void chrome.runtime.sendMessage({ panel: 'stop' }).then(load));
-    allowed.append(stop);
+    if (state.stopped) allowed.append(element('div', t('전부 취소한 상태입니다. "항상"으로 둔 것도 다시 허용하거나 크롬을 다시 켤 때까지 물어봅니다.', 'Everything was withdrawn. What is set to "always" asks too, until you allow it again or restart Chrome.'), 'note'));
+    allowed.append(undo(t('전부 취소', 'Withdraw all'), { panel: 'stop' }));
   }
 
   byId('rules-title').textContent = `${t('적용 중인 규칙', 'Rules in force')} (${state.rulesFile})`;

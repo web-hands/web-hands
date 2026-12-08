@@ -1,14 +1,14 @@
 // Extension service worker. This is where calls from the agent are checked and carried out.
 // Permissions are added to manifest.json only when a feature needs them.
 import { mergeFrames, parseRef, type FrameResult } from '../shared/frames.js';
-import { HOST_NAME, isRecord, type ExtReply, type Acted, type FileInfo, type FileReply, type FrameSnapshot, type LogReply, type PageSnapshot, type PageText, type RulesPush, type Scroll, type Status, type TabInfo } from '../shared/protocol.js';
+import { HOST_NAME, isRecord, type ExtReply, type Acted, type Closing, type FileInfo, type FileReply, type FrameSnapshot, type LogReply, type PageSnapshot, type PageText, type RulesPush, type Scroll, type Status, type TabInfo } from '../shared/protocol.js';
 import { hostOf } from '../shared/rules.js';
 import { checkUrl } from '../shared/url.js';
-import { chooserSince, dialogOn, dialogOpens, onUserStop, send } from './debugger.js';
-import { forgetWriteAllowances, levelOf, onRulesPush, overview, permit, permitUpload, permitWrite, profileName, readable, renameProfile, rulesSettled, rulesStatus, setNotifier, usedRulesFile } from './permits.js';
+import { chooserSince, dialogOn, dialogOpens, onUserStop, send, stopCount, wasUsedOn } from './debugger.js';
+import { askBeforeWriting, forgetUploadFolder, levelOf, onRulesPush, overview, permit, permitUpload, permitWrite, profileName, readable, renameProfile, rulesSettled, rulesStatus, setNotifier, usedRulesFile, withdrawAllowances } from './permits.js';
 
 // "Cancel" on Chrome's debugging bar is the user saying stop: nothing may be written anywhere until they allow it again.
-onUserStop(() => void forgetWriteAllowances('the user cancelled debugging'));
+onUserStop(() => void withdrawAllowances('the user cancelled debugging'));
 
 // ---- Connection to the native host -------------------------------------------------------------
 
@@ -98,7 +98,7 @@ async function siteOf(request: Record<string, unknown>): Promise<string | undefi
 // ---- The activity page ----------------------------------------------------------------------------
 //
 // Clicking the extension's icon shows what the agent has been doing, what was refused, and which
-// sites are open to it right now. The page only reads; its one button withdraws permission.
+// sites are open to it right now. The page only reads; its buttons only withdraw permission.
 
 const logs = new Map<string, (log: LogReply['log'] | undefined) => void>();
 
@@ -131,7 +131,16 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
     return true;
   }
   if (request === 'stop') {
-    void forgetWriteAllowances('the user pressed "withdraw" on the activity page').then(() => respond(true));
+    void withdrawAllowances('the user pressed "withdraw" on the activity page').then(() => respond(true));
+    return true;
+  }
+  // Both of these only take permission away.
+  if (request === 'ask-first') {
+    void askBeforeWriting((message as Record<string, unknown>).site).then(() => respond(true));
+    return true;
+  }
+  if (request === 'forget-folder') {
+    void forgetUploadFolder((message as Record<string, unknown>).site, (message as Record<string, unknown>).folder).then(() => respond(true));
     return true;
   }
   return undefined;
@@ -591,6 +600,8 @@ async function type(place: Place, args: Record<string, unknown>): Promise<void> 
   const key = typeof args.key === 'string' ? args.key : undefined;
   if (key !== undefined && !KEYS[key]) throw new Error(`key must be one of: ${Object.keys(KEYS).join(', ')}`);
   if (text !== undefined && text.length > 20_000) throw new Error('text is too long (20,000 characters at most per call)');
+  // A line break is typed the way a person makes one: with the Enter key, between the lines.
+  const lines = text === undefined ? [] : text.split(/\r\n|\r|\n/);
 
   // The focus is put on the element with a click, as a person would, and then checked.
   if (!(await hasFocus(place))) {
@@ -601,13 +612,36 @@ async function type(place: Place, args: Record<string, unknown>): Promise<void> 
     for (let tries = 0; tries < 20 && !(focused = await hasFocus(place)); tries++) await new Promise((resolve) => setTimeout(resolve, 50));
     if (!focused) throw new Error('Could not put the cursor in that element, so nothing was typed. Take a new snapshot.');
   }
+  // In a one-line field Enter does not start a new line: it sends the form.
+  const oneLine = (n: number) => {
+    const api = (globalThis as any).__webHands;
+    // The page's copy of the script stays for the life of the document, and this one predates the question.
+    if (!api.oneLine) return { error: 'This page was loaded before web-hands was updated, so text with line breaks cannot be typed into it yet. Nothing was typed. Type one line per call, or reload the page.' };
+    return api.oneLine(n) as boolean;
+  };
+  if (lines.length > 1 && (await one(inFrame(place, place.frameId), oneLine, [place.ref]))) {
+    throw new Error('That field holds one line, so text with line breaks cannot be typed into it. Nothing was typed. To press Enter there, give key.');
+  }
+  const stops = stopCount();
   if (args.clear === true) {
     // Select everything in the field; what is typed next replaces it.
     await send(place.tabId, 'Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, commands: ['selectAll'] });
     await send(place.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65 });
     if (!text) await press(place.tabId, 'Backspace');
   }
-  if (text) await send(place.tabId, 'Input.insertText', { text });
+  for (const [index, line] of lines.entries()) {
+    // The user pressed Cancel on the debugging bar while the lines were going in: the rest stays out.
+    const stopped = () => {
+      if (stopCount() !== stops) throw new Error(`The user stopped this after ${index} of ${lines.length} lines. Do not go on unless the user asks you to.`);
+    };
+    stopped();
+    if (index > 0) {
+      if (!(await hasFocus(place))) throw new Error(`The cursor left that element after ${index} of ${lines.length} lines, so the rest was not typed. Take a new snapshot.`);
+      await press(place.tabId, 'Enter');
+      stopped();
+    }
+    if (line) await send(place.tabId, 'Input.insertText', { text: line });
+  }
   if (key !== undefined) {
     if (!(await hasFocus(place))) throw new Error('The cursor left that element, so the key was not pressed. Take a new snapshot.');
     await press(place.tabId, key);
@@ -667,6 +701,9 @@ async function upload(place: Place, file: FileInfo): Promise<void> {
 }
 
 // ---- Tools -------------------------------------------------------------------------------------
+
+/** How long tab_close waits for the tab to go, or for the page to ask whether it may. */
+const CLOSE_WITHIN_MS = 4_000;
 
 async function handle(request: Record<string, unknown>): Promise<unknown> {
   const { session, tool } = request;
@@ -730,7 +767,20 @@ async function handle(request: Record<string, unknown>): Promise<unknown> {
     }
     case 'tab_close': {
       const tab = await ownTab(session, args.tab);
-      await chrome.tabs.remove(tab.id);
+      // A page holding unsaved work asks "Leave site?" when its tab is closed, and Chrome waits for
+      // the answer. Only the debugger hears that question, so on a tab where it has been used (no
+      // page asks before it has been typed into or clicked) it is attached before the tab is closed.
+      const waiting = async (): Promise<Closing> => ({ ...(await show(await chrome.tabs.get(tab.id))), asks: true });
+      // Asked already, by an earlier try: closing it again would change nothing.
+      if (dialogOn(tab.id)?.type === 'beforeunload') return waiting();
+      if (wasUsedOn(tab.id)) await send(tab.id, 'Page.enable').catch(() => {});
+      // Listening starts before the tab is told to close. (Any other dialog that is open now goes away with the tab.)
+      const asks = dialogOn(tab.id) ? new Promise<never>(() => {}) : dialogOpens(tab.id).then(() => 'asks' as const);
+      const closing = chrome.tabs.remove(tab.id).then(() => 'closed' as const);
+      closing.catch(() => {});
+      const outcome = await Promise.race([closing, asks, new Promise<'late'>((resolve) => setTimeout(() => resolve('late'), CLOSE_WITHIN_MS))]);
+      if (outcome === 'late') throw new Error('The tab did not close. Chrome may be asking the user whether to leave the page; if so, it closes when they answer.');
+      if (outcome === 'asks') return waiting();
       await withOwners((owners) => {
         delete owners[tab.id];
       });
@@ -765,7 +815,14 @@ async function handle(request: Record<string, unknown>): Promise<unknown> {
         // Dismissing is what gets a stuck page moving again and commits to nothing. Accepting says
         // yes to whatever the page asked ("Delete?", "Leave?"), so it is a write like any other.
         if (args.dialog === 'accept') await permitWrite([tab.url], `Accept the dialog: ${JSON.stringify(dialogOn(tab.id)?.message.slice(0, 200) ?? '')}`);
-        return acted(session, tab.id, () => send(tab.id, 'Page.handleJavaScriptDialog', { accept: args.dialog === 'accept' }).then(() => {}));
+        try {
+          return await acted(session, tab.id, () => send(tab.id, 'Page.handleJavaScriptDialog', { accept: args.dialog === 'accept' }).then(() => {}));
+        } catch (error) {
+          // The dialog was the page asking whether it may be left, because its tab was being closed: the answer closed it.
+          if (await chrome.tabs.get(tab.id).then(() => true, () => false)) throw error;
+          const closed: Acted = { id: tab.id, title: '', url: '', closed: true };
+          return closed;
+        }
       }
       const place = await mayWrite(session, args.tab, args.ref, 'Click');
       // A click may load another page. Wherever the tab ends up is judged like any other arrival.
@@ -787,7 +844,8 @@ async function handle(request: Record<string, unknown>): Promise<unknown> {
       if (typeof args.text !== 'string' && typeof args.key !== 'string' && args.clear !== true) throw new Error('Give text, key, clear or select');
       const what = [typeof args.text === 'string' ? `Type ${args.text.length} characters` : '', args.clear === true ? 'clear' : '', typeof args.key === 'string' ? `press ${args.key}` : ''].filter(Boolean).join(', ');
       const place = await mayWrite(session, args.tab, args.ref, `${what} in`);
-      if (typeof args.key === 'string') return acted(session, place.tabId, () => type(place, args));
+      // A key, or the Enter between two lines, may make the page do anything.
+      if (typeof args.key === 'string' || /[\r\n]/.test(String(args.text ?? ''))) return acted(session, place.tabId, () => type(place, args));
       await type(place, args);
       return arrived(place.tabId);
     }

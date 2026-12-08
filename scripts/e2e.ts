@@ -76,7 +76,7 @@ localhost and on frame.localhost. Answer both with:
 
 Two more windows ask about uploading test/pages/upload-sample.txt. Answer both with:
 
-  이 파일 올리기 허용 / Allow uploading this file
+  이 파일만 허용 / Allow this file only
 
 Chrome shows a "started debugging this browser" bar while this runs. Do not press its Cancel
 until the script asks you to, at the very end. The script pauses twice for 25 seconds on purpose.
@@ -292,11 +292,21 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   const typedBlind = await mcp.tool('page_type', { tab, ref: hiddenField, text: '캔버스에 쓴 글' });
   check(typedBlind.isError !== true, 'typing into a focused field with no visible area needs no click', text(typedBlind));
   has(await see(), '캔버스 내용: 캔버스에 쓴 글', 'the text arrives in the editor');
+  await mcp.tool('page_type', { tab, ref: hiddenField, text: '\n📋 목록 ✅ 끝\n\n넷째 줄' });
+  has(await see(), '캔버스 내용: 캔버스에 쓴 글 | 📋 목록 ✅ 끝 | (빈 줄) | 넷째 줄', 'several lines go into that editor with one call, emoji and an empty line included');
+  // The lines after the first go in while the field still has the cursor, so no click moves it.
   await mcp.tool('page_type', { tab, ref: refOf(page, 'textbox "본문"'), text: '첫 줄' });
+  await mcp.tool('page_type', { tab, ref: refOf(page, 'textbox "본문"'), text: '\n둘째 줄\n\n📋 넷째 줄' });
   await mcp.tool('page_type', { tab, ref: refOf(page, 'textbox "편집기"'), text: '편집기에 쓴 글' });
+  await mcp.tool('page_type', { tab, ref: refOf(page, 'textbox "편집기"'), text: '\n📋 둘째 문단\n셋째 문단' });
   page = await see();
   has(page, '입력된 본문: 첫 줄', 'textarea');
   has(page, '편집기 내용: 편집기에 쓴 글', 'contenteditable editor');
+  has(page, '입력된 본문: 첫 줄 | 둘째 줄 | (빈 줄) | 📋 넷째 줄', 'line breaks in the text become new lines in a textarea');
+  has(page, '편집기 내용: 편집기에 쓴 글 | 📋 둘째 문단 | 셋째 문단', 'and new paragraphs in a contenteditable editor');
+  const twoLines = await mcp.tool('page_type', { tab, ref: titleRef, text: '한 줄\n두 줄' });
+  check(twoLines.isError === true && text(twoLines).includes('holds one line'), 'text with a line break is refused in a one-line field, where Enter would send the form', text(twoLines));
+  has(await see(), '입력된 제목: 새 제목', 'and nothing of it was typed');
 
   console.log('\nwriting: checkbox, dropdown');
   await mcp.tool('page_click', { tab, ref: refOf(page, 'checkbox "동의"') });
@@ -411,6 +421,19 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   const blockedShot = await mcp.tool('page_screenshot', { tab });
   check(blockedShot.isError === true && text(blockedShot).includes('blocked.localhost'), 'a screenshot is refused on a page that embeds a blocked site', text(blockedShot));
 
+  console.log('\nclosing a tab that holds unsaved work');
+  const draftTab = await openOrStop(`${originB}/draft.html`);
+  const draftPage = text(await mcp.tool('page_snapshot', { tab: draftTab }));
+  await mcp.tool('page_type', { tab: draftTab, ref: refOf(draftPage, 'textbox "초안"'), text: '쓰다 만 글' });
+  const held = await mcp.tool('tab_close', { tab: draftTab });
+  has(text(held), `Tab ${draftTab} is still open: the page asks whether it may be left`, 'tab_close comes back at once when the page asks before it is left');
+  has(text(await mcp.tool('page_click', { tab: draftTab, dialog: 'dismiss' })), 'Dialog dismissed.', 'dismissing keeps the tab');
+  has(text(await mcp.tool('page_snapshot', { tab: draftTab })), '저장 안 된 글: 쓰다 만 글', 'with what was typed still there');
+  await mcp.tool('tab_close', { tab: draftTab });
+  has(text(await mcp.tool('page_click', { tab: draftTab, dialog: 'accept' })), `Tab ${draftTab} has closed.`, 'accepting closes it');
+  lacks(text(await mcp.tool('tabs_list')), `tab ${draftTab}:`, 'and it is gone from the list');
+  tabs.splice(tabs.indexOf(draftTab), 1);
+
   console.log('\nstopping the agent');
   await mcp.tool('tab_navigate', { tab, url: `${originB}/write.html` });
   const stopPage = await see();
@@ -445,7 +468,11 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   failed++;
   console.log(`✖ stopped: ${error instanceof Error ? error.message : String(error)}`);
 } finally {
-  for (const tab of tabs) await mcp.tool('tab_close', { tab }).catch(() => {});
+  for (const tab of tabs) {
+    // A tab that asks before it is left is told yes, so a run that stopped half-way leaves nothing open.
+    const closing = await mcp.tool('tab_close', { tab }).catch(() => undefined);
+    if (closing && text(closing).includes('is still open')) await mcp.tool('page_click', { tab, dialog: 'accept' }).catch(() => {});
+  }
   mcp.child.kill();
   a.close();
   b.close();
