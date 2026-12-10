@@ -14,9 +14,18 @@ import { dir, logDir } from '../shared/paths.js';
 import { startServer, type ToolResult } from '../test/helpers.js';
 import { builtHost, installedHost, repo } from './lib.js';
 
+// What the person at the keyboard has to do is said in their language, as the windows in Chrome are.
+const korean = Intl.DateTimeFormat().resolvedOptions().locale.startsWith('ko');
+const t = (ko: string, en: string) => (korean ? ko : en);
+
 // Chrome runs the installed copy of the host. Against an older one, checks fail for no visible reason.
 if (!existsSync(installedHost) || !readFileSync(installedHost).equals(readFileSync(builtHost))) {
-  console.log('The host Chrome runs is not the one just built. Run `npm run setup`, reload the extension in every Chrome profile that has it, and run this again.');
+  console.log(
+    t(
+      '크롬이 실행하는 호스트가 방금 빌드한 것과 다릅니다. `npm run setup`을 돌리고, 확장이 깔린 크롬 프로필마다 확장 카드를 새로고침한 뒤 다시 실행하세요.',
+      'The host Chrome runs is not the one just built. Run `npm run setup`, reload the extension in every Chrome profile that has it, and run this again.',
+    ),
+  );
   process.exit(1);
 }
 
@@ -68,29 +77,62 @@ const started = await startServer(dir);
 const mcp = { ...started, tool: (name: string, args: Record<string, unknown> = {}) => started.tool(name, name === 'tab_open' && profile ? { ...args, profile } : args) };
 const tabs: number[] = [];
 try {
-  console.log(`site rules
+  console.log(
+    t(
+      `사이트 규칙
+
+크롬에 질문 창이 뜨면 아래대로 답하세요(사이트마다 한 번만 묻고 기억합니다).
+
+  127.0.0.1           →  읽기만 허용
+  localhost           →  읽기+쓰기 허용
+  blocked.localhost   →  차단
+  frame.localhost     →  읽기+쓰기 허용
+
+조금 뒤 스크립트가 클릭을 시작하면, 에이전트가 localhost와 frame.localhost에서
+동작해도 되는지 묻는 다른 창이 뜹니다. 둘 다 이렇게 답하세요.
+
+  15분간 허용        ("이번만 허용"이나 "항상 허용"이 아닙니다)
+
+test/pages/upload-sample.txt를 올려도 되는지 묻는 창이 두 번 더 뜹니다. 둘 다 이렇게 답하세요.
+
+  이 파일만 허용     ("이 폴더 15분간 허용"이나 "이 폴더 항상 허용"이 아닙니다)
+
+페이지가 띄우는 대화상자와 "사이트에서 나가시겠습니까?" 창은 누르지 말고 그대로 두세요.
+스크립트가 직접 답합니다.
+
+실행하는 동안 크롬에 "이 브라우저를 디버깅하기 시작했습니다" 막대가 보입니다. 맨 끝에
+스크립트가 누르라고 할 때까지 그 막대의 "취소"를 누르지 마세요. 스크립트는 일부러 25초씩
+두 번 멈춥니다.
+
+답을 기다리는 중입니다. 창은 90초가 지나면 저절로 닫힙니다.
+`,
+      `site rules
 
 If Chrome opens a question window, answer it like this (each is asked once, then remembered):
 
-  127.0.0.1           →  읽기만 허용 / Allow reading
-  localhost           →  읽기+쓰기 허용 / Allow reading and writing
-  blocked.localhost   →  차단 / Block
-  frame.localhost     →  읽기+쓰기 허용 / Allow reading and writing
+  127.0.0.1           →  Allow reading
+  localhost           →  Allow reading and writing
+  blocked.localhost   →  Block
+  frame.localhost     →  Allow reading and writing
 
 Later, when the script starts clicking, a different window asks whether the agent may act on
 localhost and on frame.localhost. Answer both with:
 
-  15분간 허용 / Allow for 15 minutes
+  Allow for 15 minutes        (not "Allow this once", not "Always allow")
 
 Two more windows ask about uploading test/pages/upload-sample.txt. Answer both with:
 
-  이 파일만 허용 / Allow this file only
+  Allow this file only        (not one of the two folder buttons)
+
+Leave the dialogs a page opens, and Chrome's "Leave site?" window, alone: the script answers them.
 
 Chrome shows a "started debugging this browser" bar while this runs. Do not press its Cancel
 until the script asks you to, at the very end. The script pauses twice for 25 seconds on purpose.
 
 Waiting for your answers. A window closes by itself after 90 seconds.
-`);
+`,
+    ),
+  );
   const openOrStop = async (url: string): Promise<number> => {
     const out = text(await mcp.tool('tab_open', { url }));
     const id = Number(/Opened tab (\d+)/.exec(out)?.[1]);
@@ -383,7 +425,7 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   const stuck = await mcp.tool('page_snapshot', { tab });
   check(stuck.isError === true && text(stuck).includes('A dialog is open on this page and blocks it'), 'while it is open, the page cannot be read', text(stuck));
   has(text(await mcp.tool('tabs_list')), 'a confirm dialog is open and says: "정말 지울까요?"', 'tabs_list shows what the dialog says');
-  console.log('  (waiting 25 seconds with the dialog open)');
+  console.log(t('  (대화상자를 띄운 채 25초 기다립니다. 누르지 마세요)', '  (waiting 25 seconds with the dialog open: leave it alone)'));
   await sleep(25_000);
   const stillStuck = await mcp.tool('page_snapshot', { tab });
   check(stillStuck.isError === true && text(stillStuck).includes('A dialog is open on this page'), 'the dialog is still known after a long wait', text(stillStuck));
@@ -447,7 +489,12 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   const stopPage = await see();
   await mcp.tool('page_click', { tab, ref: refOf(stopPage, 'button "누르기"') });
   const before = Date.now();
-  console.log('  NOW press "취소 / Cancel" on Chrome\'s "started debugging this browser" bar. Waiting up to 60 seconds; skipped if you do not.');
+  console.log(
+    t(
+      '  지금 크롬의 "이 브라우저를 디버깅하기 시작했습니다" 막대에서 "취소"를 누르세요. 60초까지 기다리고, 누르지 않으면 건너뜁니다.',
+      '  NOW press "Cancel" on Chrome\'s "started debugging this browser" bar. Waiting up to 60 seconds; skipped if you do not.',
+    ),
+  );
   const cleared = async () => {
     for (const file of existsSync(logDir) ? readdirSync(logDir).slice(-2) : []) {
       for (const line of readFileSync(join(logDir, file), 'utf8').split('\n')) {
@@ -459,10 +506,10 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   let stopped = false;
   for (let i = 0; i < 120 && !(stopped = await cleared()); i++) await sleep(500);
   if (!stopped) {
-    console.log('  (skipped: Cancel was not pressed)');
+    console.log(t('  (건너뜀: 취소를 누르지 않았습니다)', '  (skipped: Cancel was not pressed)'));
   } else {
     check(true, 'pressing Cancel on the debugging bar is recorded as the user stopping the agent');
-    console.log('  A window now asks about localhost again. Answer it with: 거부 / Refuse');
+    console.log(t('  localhost에 대해 다시 묻는 창이 뜹니다. 이렇게 답하세요: 거부', '  A window now asks about localhost again. Answer it with: Refuse'));
     const afterStop = await mcp.tool('page_click', { tab, ref: refOf(stopPage, 'button "누르기"') });
     check(afterStop.isError === true && text(afterStop).includes('The user refused this action'), 'after Cancel the "allow for 15 minutes" is gone: the next click asks again, and "refuse" stops it', text(afterStop));
     has(await see(), '눌린 횟수: 1', 'and the button was not clicked');
@@ -485,5 +532,5 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   a.close();
   b.close();
 }
-console.log(failed === 0 ? '\nAll checks passed.' : `\n${failed} check(s) failed.${failures.map((label) => `\n  ✖ ${label}`).join('')}`);
+console.log(failed === 0 ? t('\n모든 검사가 통과했습니다.', '\nAll checks passed.') : `\n${t(`검사 ${failed}개가 실패했습니다.`, `${failed} check(s) failed.`)}${failures.map((label) => `\n  ✖ ${label}`).join('')}`);
 process.exit(failed === 0 ? 0 : 1);
