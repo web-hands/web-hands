@@ -12,7 +12,13 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { dir, logDir } from '../shared/paths.js';
 import { startServer, type ToolResult } from '../test/helpers.js';
-import { repo } from './lib.js';
+import { builtHost, installedHost, repo } from './lib.js';
+
+// Chrome runs the installed copy of the host. Against an older one, checks fail for no visible reason.
+if (!existsSync(installedHost) || !readFileSync(installedHost).equals(readFileSync(builtHost))) {
+  console.log('The host Chrome runs is not the one just built. Run `npm run setup`, reload the extension in every Chrome profile that has it, and run this again.');
+  process.exit(1);
+}
 
 const paragraphs = Array.from({ length: 400 }, (_, i) => `<p>${i + 1}번째 문단입니다. 본문을 길게 만들려고 넣은 문장이고, 한글이 대부분입니다. PARAGRAPH-${i + 1}</p>`).join('\n');
 
@@ -33,10 +39,12 @@ function serve(other: () => string): Promise<Server> {
 }
 
 let failed = 0;
+const failures: string[] = [];
 function check(ok: boolean, label: string, detail = ''): void {
   console.log(`${ok ? '✔' : '✖'} ${label}`);
   if (!ok) {
     failed++;
+    failures.push(label);
     if (detail) console.log(detail.split('\n').map((line) => `    ${line}`).join('\n'));
   }
 }
@@ -477,5 +485,5 @@ Waiting for your answers. A window closes by itself after 90 seconds.
   a.close();
   b.close();
 }
-console.log(failed === 0 ? '\nAll checks passed.' : `\n${failed} check(s) failed.`);
+console.log(failed === 0 ? '\nAll checks passed.' : `\n${failed} check(s) failed.${failures.map((label) => `\n  ✖ ${label}`).join('')}`);
 process.exit(failed === 0 ? 0 : 1);
