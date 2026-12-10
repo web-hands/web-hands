@@ -815,14 +815,19 @@ async function handle(request: Record<string, unknown>): Promise<unknown> {
         // Dismissing is what gets a stuck page moving again and commits to nothing. Accepting says
         // yes to whatever the page asked ("Delete?", "Leave?"), so it is a write like any other.
         if (args.dialog === 'accept') await permitWrite([tab.url], `Accept the dialog: ${JSON.stringify(dialogOn(tab.id)?.message.slice(0, 200) ?? '')}`);
+        // The page asking whether it may be left, most often because its tab is being closed: the
+        // tab goes a moment after the yes, not with it.
+        const leaving = args.dialog === 'accept' && dialogOn(tab.id)?.type === 'beforeunload';
+        const gone = () => chrome.tabs.get(tab.id).then(() => false, () => true);
         try {
-          return await acted(session, tab.id, () => send(tab.id, 'Page.handleJavaScriptDialog', { accept: args.dialog === 'accept' }).then(() => {}));
+          const done = await acted(session, tab.id, () => send(tab.id, 'Page.handleJavaScriptDialog', { accept: args.dialog === 'accept' }).then(() => {}));
+          for (let tries = 0; leaving && tries < 40 && !(await gone()); tries++) await new Promise((resolve) => setTimeout(resolve, 50));
+          if (!leaving || !(await gone())) return done;
         } catch (error) {
-          // The dialog was the page asking whether it may be left, because its tab was being closed: the answer closed it.
-          if (await chrome.tabs.get(tab.id).then(() => true, () => false)) throw error;
-          const closed: Acted = { id: tab.id, title: '', url: '', closed: true };
-          return closed;
+          if (!(await gone())) throw error;
         }
+        const closed: Acted = { id: tab.id, title: '', url: '', closed: true };
+        return closed;
       }
       const place = await mayWrite(session, args.tab, args.ref, 'Click');
       // A click may load another page. Wherever the tab ends up is judged like any other arrival.

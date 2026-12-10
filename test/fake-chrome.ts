@@ -204,9 +204,13 @@ export function loadExtension(local: Record<string, unknown> = {}) {
           onDebugEvent.fire({ tabId }, 'Page.javascriptDialogClosed', {});
           frozen?.();
           if (leaving?.id === tabId && params.accept) {
-            tabs.delete(tabId);
-            debugging.delete(tabId);
-            leaving.done();
+            // As in Chrome: the answer is taken first, and the tab goes a moment later.
+            const { done } = leaving;
+            setTimeout(() => {
+              tabs.delete(tabId);
+              debugging.delete(tabId);
+              done();
+            }, 20);
           }
           if (leaving?.id === tabId) leaving = undefined;
         }
